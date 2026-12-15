@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Expo & Metro
+.expo/
+dist/
+web-build/
+
+# Android / Gradle / CMake
+android/.gradle/
+android/app/.cxx/
+android/app/build/
+android/build/
+android/local.properties
+*.apk
+*.aab
+
+# Environment & OS files
+.env
+.env*.local
+.DS_Store
+Thumbs.db
