@@ -1,0 +1,108 @@
+import { StyleSheet } from "react-native";
+
+export const COLORS: Record<string, string> = {
+  bg: "#F4F4F5",
+  card: "#FAFAFA",
+  white: "#FFFFFF",
+  border: "#E4E4E7",
+  textPrimary: "#18181B",
+  textSecondary: "#71717A",
+  charcoal: "#27272A",
+  attendedBg: "#DCFCE7",
+  attendedText: "#15803D",
+  absentBg: "#FEE2E2",
+  absentText: "#B91C1C",
+  excusedBg: "#FEF3C7",
+  excusedText: "#B45309",
+  liveBg: "#DBEAFE",
+  liveText: "#1D4ED8",
+  lightblue: "#f3f8ff",
+  borderBlue: "#7badff",
+};
+
+export const sharedStyles = StyleSheet.create({
+  safeArea: {
+    flex: 1,
+    backgroundColor: COLORS.bg,
+  },
+  container: {
+    flex: 1,
+    paddingHorizontal: 18,
+  },
+  headerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingVertical: 14,
+  },
+  headerTitle: {
+    fontSize: 18,
+    fontWeight: "700",
+    color: COLORS.textPrimary,
+  },
+  pageTitle: {
+    fontSize: 24,
+    fontWeight: "700",
+    color: COLORS.textPrimary,
+    letterSpacing: -0.4,
+  },
+  subtitle: {
+    fontSize: 13,
+    color: COLORS.textSecondary,
+    marginTop: 2,
+  },
+  card: {
+    backgroundColor: COLORS.white,
+    borderRadius: 16,
+    padding: 16,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    marginBottom: 14,
+  },
+  cardLabel: {
+    fontSize: 13,
+    fontWeight: "600",
+    color: COLORS.textPrimary,
+    marginBottom: 10,
+  },
+  input: {
+    backgroundColor: COLORS.card,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    fontSize: 15,
+    color: COLORS.textPrimary,
+  },
+  primaryBtn: {
+    backgroundColor: COLORS.charcoal,
+    borderRadius: 12,
+    paddingVertical: 15,
+    alignItems: "center",
+    justifyContent: "center",
+    flexDirection: "row",
+    gap: 8,
+  },
+  primaryBtnText: {
+    color: COLORS.white,
+    fontSize: 15,
+    fontWeight: "600",
+  },
+  secondaryBtn: {
+    backgroundColor: COLORS.white,
+    borderRadius: 12,
+    paddingVertical: 14,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    flexDirection: "row",
+    gap: 8,
+  },
+  secondaryBtnText: {
+    color: COLORS.textPrimary,
+    fontSize: 15,
+    fontWeight: "600",
+  },
+});
