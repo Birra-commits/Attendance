@@ -1,0 +1,47 @@
+When you are ready to require users to update the app, change three fields in your public Gist version.json—no code edit is needed once ForceUpdateGate.tsx is wired up.
+
+1. Update Your Public Gist version.json
+Edit your Gist so devMode is false and minSupportedVersion 
+(or latestVersion with forceUpdate: true) is higher than the 
+version currently installed on users' phones (for example, "1.0.0" -> "1.1.0"):
+
+{
+  "minSupportedVersion": "1.1.0",
+  "latestVersion": "1.1.0",
+  "forceUpdate": true,
+  "devMode": false,
+  "title": "Update Required",
+  "message": "A new version of the Attendance app is ready. Please download and install the latest update to continue.",
+  "downloadUrl": "https://github.com/Birra-commits/attendance/releases/latest"
+}
+
+
+2. What Happens on Users' Phones
+When online: ForceUpdateGate sees "devMode": false 
+and currentVersion ("1.0.0") < minSupportedVersion ("1.1.0"). 
+It hides the dev banner and locks the screen behind the Update 
+Required modal. Tapping Download Update opens downloadUrl in their 
+browser so they can download and install the new .apk.
+
+When offline: If a phone has no internet connection 
+(or takes longer than 3500ms), the request aborts silently so 
+offline attendance recording keeps working without locking users 
+out in the field.
+
+3. Checklist Before Pushing a Forced Update to Real Users
+Build and upload the new APK first: Bump "version" in app.json 
+to "1.1.0", build the .apk, and upload it to downloadUrl 
+(such as a GitHub Release or direct APK link) before editing the 
+Gist, so users don't hit a dead link.
+
+Test the modal right now on npx expo start: With 
+ALLOW_REMOTE_IN_DEV = true in ForceUpdateGate.tsx 
+(which treats Expo Go's version as "1.0.0"), 
+saving "devMode": false and "minSupportedVersion": "1.1.0" in 
+your Gist and reloading (r in PowerShell) will immediately switch 
+from the banner to the blocking Update Required modal.
+
+Set ALLOW_REMOTE_IN_DEV = false before your production build: 
+Change ALLOW_REMOTE_IN_DEV back to false in ForceUpdateGate.tsx 
+before building your production APK so future local Metro runs 
+stay unblocked.

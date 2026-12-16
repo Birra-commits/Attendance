@@ -55,6 +55,106 @@ export interface ParsedRosterResult {
   students: StudentRecord[];
 }
 
+export interface CleanRosterRow {
+  sn: number;
+  id: string;
+  name: string;
+}
+
+function normalizeStudentIdKey(id?: string): string {
+  return (id ?? "").trim().toUpperCase();
+}
+
+export function parseCleanStudentRows(ws: XLSX.WorkSheet): {
+  students: CleanRosterRow[];
+  duplicateIdsRemoved: string[];
+} {
+  const matrix = XLSX.utils.sheet_to_json<(string | number | null)[]>(ws, {
+    header: 1,
+    defval: "",
+    blankrows: false,
+  });
+
+  const nonEmptyCols: number[] = [];
+  const maxCols = matrix.reduce((m, r) => Math.max(m, r.length), 0);
+  for (let c = 0; c < maxCols; c++) {
+    const hasAnyValue = matrix.some(
+      (r) => String(r[c] ?? "").trim().length > 0,
+    );
+    if (hasAnyValue) nonEmptyCols.push(c);
+  }
+
+  const compactRows = matrix.map((r) =>
+    nonEmptyCols.map((c) => String(r[c] ?? "").trim()),
+  );
+
+  let headerRowIdx = -1;
+  let idCol = -1;
+  let nameCol = -1;
+  let snCol = -1;
+
+  for (let r = 0; r < Math.min(compactRows.length, 15); r++) {
+    const row = compactRows[r].map((cell) => cell.toLowerCase());
+    const foundId = row.findIndex((h) =>
+      ["id", "student id", "student_id", "reg no", "reg_no", "code"].includes(
+        h,
+      ),
+    );
+    const foundName = row.findIndex((h) =>
+      ["name", "full name", "student name", "full_name"].includes(h),
+    );
+    const foundSn = row.findIndex((h) =>
+      ["sn", "s.n", "no", "no.", "#", "roll"].includes(h),
+    );
+
+    if (foundId !== -1 && foundName !== -1) {
+      headerRowIdx = r;
+      idCol = foundId;
+      nameCol = foundName;
+      snCol = foundSn;
+      break;
+    }
+  }
+
+  const dataStartIdx = headerRowIdx >= 0 ? headerRowIdx + 1 : 0;
+  if (idCol === -1 || nameCol === -1) {
+    idCol = 0;
+    nameCol = 1;
+  }
+
+  const seenIds = new Set<string>();
+  const duplicateIdsRemoved: string[] = [];
+  const students: CleanRosterRow[] = [];
+
+  for (let r = dataStartIdx; r < compactRows.length; r++) {
+    const row = compactRows[r];
+    if (row.every((cell) => cell === "")) continue;
+
+    const rawId = (row[idCol] ?? "").trim();
+    const rawName = (row[nameCol] ?? "").trim();
+    if (!rawId && !rawName) continue;
+
+    const cleanId = rawId || `STU-${students.length + 1}`;
+    const key = normalizeStudentIdKey(cleanId);
+
+    if (seenIds.has(key)) {
+      duplicateIdsRemoved.push(cleanId);
+      continue;
+    }
+
+    seenIds.add(key);
+    const parsedSn = snCol !== -1 ? parseInt(row[snCol] ?? "", 10) : Number.NaN;
+
+    students.push({
+      sn: Number.isNaN(parsedSn) ? students.length + 1 : parsedSn,
+      id: cleanId,
+      name: rawName || "Unnamed Student",
+    });
+  }
+
+  return { students, duplicateIdsRemoved };
+}
+
 export function getTodayEthiopian(): EthiopianDateParts {
   const now = new Date();
   const jd = Math.floor(now.getTime() / 86400000) + 2440587.5;
@@ -102,31 +202,15 @@ export async function pickAndParseRosterExcel(): Promise<ParsedRosterResult | nu
   const workbook = XLSX.read(arrayBuffer, { type: "array" });
   const firstSheetName = workbook.SheetNames[0];
   const worksheet = workbook.Sheets[firstSheetName];
-  const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(worksheet, {
-    defval: "",
-  });
+  const { students: cleanedStudents } = parseCleanStudentRows(worksheet);
 
-  const students: StudentRecord[] = rawRows.flatMap(
-    (row, idx): StudentRecord[] => {
-      const rawSn = row.SN ?? row.sn ?? idx + 1;
-      const id = String(row.ID ?? row.id ?? row["Student ID"] ?? "").trim();
-      const name = String(
-        row.Name ?? row.name ?? row["Full Name"] ?? "",
-      ).trim();
-
-      if (!id && !name) return [];
-
-      return [
-        {
-          sn: Number(rawSn) || idx + 1,
-          id,
-          name,
-          status: "Absent" as AttendanceStatus,
-          checkedInAt: null,
-        },
-      ];
-    },
-  );
+  const students: StudentRecord[] = cleanedStudents.map((row, idx) => ({
+    sn: row.sn || idx + 1,
+    id: row.id,
+    name: row.name,
+    status: "Absent" as AttendanceStatus,
+    checkedInAt: null,
+  }));
 
   const sourceLabel = `${firstSheetName} ${file.name}`;
   const match = sourceLabel.match(/(?:section|class)\s*([A-F])/i);

@@ -1,22 +1,28 @@
 import Constants from "expo-constants";
 import { useEffect, useState } from "react";
 import {
-    Linking,
-    Modal,
-    Pressable,
-    StyleSheet,
-    Text,
-    View,
+  Linking,
+  Modal,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
 } from "react-native";
 
-const UPDATE_CONFIG_URL = "https://YOUR-PUBLIC-ENDPOINT/version.json";
+const UPDATE_CONFIG_URL =
+  "https://gist.githubusercontent.com/Birra-commits/68a3197579c5c6ccb84888816a1de8d3/raw/version.json";
 const REQUEST_TIMEOUT_MS = 3500;
+
+// Set to true while testing Gist behavior in `npx expo start`;
+// set to false before building production APK if you don't want Metro dev sessions checking remote config.
+const ALLOW_REMOTE_IN_DEV = true;
 
 interface RemoteUpdateConfig {
   minSupportedVersion?: string;
   latestVersion?: string;
   forceUpdate?: boolean;
   devMode?: boolean;
+  devBannerText?: string;
   title?: string;
   message?: string;
   downloadUrl?: string;
@@ -63,6 +69,7 @@ async function fetchWithTimeout(
 
 export function ForceUpdateGate() {
   const [mustUpdate, setMustUpdate] = useState(false);
+  const [showDevBanner, setShowDevBanner] = useState(false);
   const [config, setConfig] = useState<RemoteUpdateConfig | null>(null);
 
   useEffect(() => {
@@ -70,8 +77,7 @@ export function ForceUpdateGate() {
 
     const checkForUpdate = async () => {
       try {
-        const localDevFlag = Boolean(Constants.expoConfig?.extra?.devMode);
-        if (__DEV__ || localDevFlag) {
+        if (__DEV__ && !ALLOW_REMOTE_IN_DEV) {
           return;
         }
 
@@ -86,12 +92,18 @@ export function ForceUpdateGate() {
         const data: RemoteUpdateConfig = await response.json();
         if (!active || !data) return;
 
-        // Turn development bypass ON when remote devMode is true
+        setConfig(data);
+
+        // 1. If remote devMode is true: show "Development Mode / Coming Soon" banner and do NOT lock app
         if (data.devMode) {
+          setShowDevBanner(true);
           setMustUpdate(false);
           return;
         }
 
+        setShowDevBanner(false);
+
+        // 2. If remote devMode is false: enforce update if app version is behind
         const belowMinVersion = data.minSupportedVersion
           ? compareSemver(currentVersion, data.minSupportedVersion) < 0
           : false;
@@ -102,11 +114,12 @@ export function ForceUpdateGate() {
             : false;
 
         if (belowMinVersion || forcedBehindLatest) {
-          setConfig(data);
           setMustUpdate(true);
+        } else {
+          setMustUpdate(false);
         }
       } catch {
-        // Offline, timeout (>3500ms), or network error: fail silently for offline use
+        // Offline or timeout (>3500ms): fail silently so offline attendance works normally
       }
     };
 
@@ -125,46 +138,82 @@ export function ForceUpdateGate() {
     }
   };
 
-  if (!mustUpdate || !config) return null;
-
   return (
-    <Modal
-      transparent
-      animationType="fade"
-      visible={mustUpdate}
-      onRequestClose={() => {
-        // Blocked while force update is active
-      }}
-    >
-      <View style={styles.backdrop}>
-        <View style={styles.card}>
-          <Text style={styles.badge}>UPDATE REQUIRED</Text>
-          <Text style={styles.title}>
-            {config.title ?? "App Update Available"}
-          </Text>
-          <Text style={styles.message}>
-            {config.message ??
-              "Please update to the latest version of the Attendance app to continue."}
-          </Text>
-
-          {config.downloadUrl ? (
-            <Pressable
-              onPress={handleOpenUpdate}
-              style={({ pressed }) => [
-                styles.button,
-                pressed && styles.buttonPressed,
-              ]}
-            >
-              <Text style={styles.buttonText}>Download Update</Text>
-            </Pressable>
-          ) : null}
+    <>
+      {/* Non-blocking banner when remote devMode is true */}
+      {showDevBanner && !mustUpdate ? (
+        <View pointerEvents="none" style={styles.devBannerContainer}>
+          <View style={styles.devBannerPill}>
+            <Text style={styles.devBannerText}>
+              {config?.devBannerText ??
+                "Development Mode • New features coming soon"}
+            </Text>
+          </View>
         </View>
-      </View>
-    </Modal>
+      ) : null}
+
+      {/* Blocking modal when remote devMode is false and update is required */}
+      <Modal
+        transparent
+        animationType="fade"
+        visible={mustUpdate}
+        onRequestClose={() => {
+          // Blocked while force update is required
+        }}
+      >
+        <View style={styles.backdrop}>
+          <View style={styles.card}>
+            <Text style={styles.badge}>UPDATE REQUIRED</Text>
+            <Text style={styles.title}>
+              {config?.title ?? "Update Available"}
+            </Text>
+            <Text style={styles.message}>
+              {config?.message ??
+                "Please update to the latest version of the Attendance app to continue."}
+            </Text>
+
+            {config?.downloadUrl ? (
+              <Pressable
+                onPress={handleOpenUpdate}
+                style={({ pressed }) => [
+                  styles.button,
+                  pressed && styles.buttonPressed,
+                ]}
+              >
+                <Text style={styles.buttonText}>Download Update</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      </Modal>
+    </>
   );
 }
 
 const styles = StyleSheet.create({
+  devBannerContainer: {
+    position: "absolute",
+    top: 44,
+    left: 16,
+    right: 16,
+    alignItems: "center",
+    zIndex: 999,
+  },
+  devBannerPill: {
+    backgroundColor: "#FEF3C7",
+    borderColor: "#F59E0B",
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 999,
+    elevation: 4,
+  },
+  devBannerText: {
+    color: "#92400E",
+    fontSize: 12,
+    fontWeight: "700",
+    textAlign: "center",
+  },
   backdrop: {
     flex: 1,
     backgroundColor: "rgba(15, 23, 42, 0.65)",
@@ -228,3 +277,10 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
 });
+
+/**
+ * OLD LINK
+ * const UPDATE_CONFIG_URL =
+  "https://https://gist.githubusercontent.com/Birra-commits/68a3197579c5c6ccb84888816a1de8d3/raw/9e22c21c434d166e6ad196947aa250e180c7d666/version.json";
+ * 
+ */

@@ -12,7 +12,11 @@
         "foregroundImage": "assets/icon.png",
         "backgroundColor": "#F4F4F5"
       },
-      "permissions": ["CAMERA"]
+      "permissions": [
+        "CAMERA",
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO"
+      ]
     },
     "ios": {
       "supportsTablet": true,
@@ -23,10 +27,10 @@
       [
         "expo-splash-screen",
         {
-          "image": "assets/splash.png",
-          "imageWidth": 240,
+          "image": "assets/icon.png",
+          "imageWidth": 700,
           "resizeMode": "contain",
-          "backgroundColor": "#F4F4F5"
+          "backgroundColor": "#FEFEFE"
         }
       ],
       [
@@ -47,6 +51,16 @@
       "expo-sharing",
       "expo-font",
       "expo-build-properties"
-    ]
+    ],
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "c6139500-23d3-43ca-bc79-e7d6e5df3f8e"
+      }
+    }
   }
 }
