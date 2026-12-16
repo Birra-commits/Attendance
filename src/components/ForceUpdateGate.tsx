@@ -9,13 +9,14 @@ import {
     View,
 } from "react-native";
 
-const UPDATE_CONFIG_URL = "https://example.com/attendance-version.json";
+const UPDATE_CONFIG_URL = "https://YOUR-PUBLIC-ENDPOINT/version.json";
 const REQUEST_TIMEOUT_MS = 3500;
 
 interface RemoteUpdateConfig {
   minSupportedVersion?: string;
   latestVersion?: string;
   forceUpdate?: boolean;
+  devMode?: boolean;
   title?: string;
   message?: string;
   downloadUrl?: string;
@@ -47,9 +48,10 @@ async function fetchWithTimeout(
 ): Promise<Response> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const cacheBustedUrl = `${url}${url.includes("?") ? "&" : "?"}t=${Date.now()}`;
 
   try {
-    return await fetch(url, {
+    return await fetch(cacheBustedUrl, {
       method: "GET",
       headers: { "Cache-Control": "no-cache" },
       signal: controller.signal,
@@ -68,6 +70,11 @@ export function ForceUpdateGate() {
 
     const checkForUpdate = async () => {
       try {
+        const localDevFlag = Boolean(Constants.expoConfig?.extra?.devMode);
+        if (__DEV__ || localDevFlag) {
+          return;
+        }
+
         const currentVersion = Constants.expoConfig?.version ?? "1.0.0";
         const response = await fetchWithTimeout(
           UPDATE_CONFIG_URL,
@@ -78,6 +85,12 @@ export function ForceUpdateGate() {
 
         const data: RemoteUpdateConfig = await response.json();
         if (!active || !data) return;
+
+        // Turn development bypass ON when remote devMode is true
+        if (data.devMode) {
+          setMustUpdate(false);
+          return;
+        }
 
         const belowMinVersion = data.minSupportedVersion
           ? compareSemver(currentVersion, data.minSupportedVersion) < 0
@@ -93,8 +106,7 @@ export function ForceUpdateGate() {
           setMustUpdate(true);
         }
       } catch {
-        // Offline, request aborted by timeout, or unreachable endpoint:
-        // Do not block offline usage.
+        // Offline, timeout (>3500ms), or network error: fail silently for offline use
       }
     };
 
@@ -121,7 +133,7 @@ export function ForceUpdateGate() {
       animationType="fade"
       visible={mustUpdate}
       onRequestClose={() => {
-        // Intentionally blocked while force update is active
+        // Blocked while force update is active
       }}
     >
       <View style={styles.backdrop}>
