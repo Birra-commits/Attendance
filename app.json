@@ -9,7 +9,7 @@
     "android": {
       "package": "com.example.qrattendance",
       "adaptiveIcon": {
-        "foregroundImage": "assets/icon.png",
+        "foregroundImage": "assets/iconapk.png",
         "backgroundColor": "#F4F4F5"
       },
       "permissions": [
@@ -28,7 +28,7 @@
         "expo-splash-screen",
         {
           "image": "assets/icon.png",
-          "imageWidth": 700,
+          "imageWidth": 200,
           "resizeMode": "contain",
           "backgroundColor": "#FEFEFE"
         }
@@ -42,6 +42,7 @@
       [
         "expo-build-properties",
         {
+          "usesCleartextTraffic": true,
           "android": {
             "enableMinifyInReleaseBuilds": true,
             "enableShrinkResourcesInReleaseBuilds": true

@@ -5,9 +5,8 @@ import {
   CameraView,
   useCameraPermissions,
 } from "expo-camera";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Alert,
   FlatList,
   Modal,
   ScrollView,
@@ -18,6 +17,7 @@ import {
   TouchableOpacity,
   View,
 } from "react-native";
+import bridge from "react-native-http-bridge-refurbished";
 import QRCode from "react-native-qrcode-svg";
 import { SafeAreaView } from "react-native-safe-area-context";
 import OnboardingScreens from "../src/components/OnboardingScreens";
@@ -47,8 +47,37 @@ import {
   normalizeRosterKey,
 } from "../src/utils/cycleExportUtils";
 
-type ScreenName = "dashboard" | "setup" | "qr" | "student" | "list";
+type ScreenName =
+  | "dashboard"
+  | "setup"
+  | "qr"
+  | "student"
+  | "list"
+  | "sessions"
+  | "hotspot";
 type StatusFilter = "ALL" | AttendanceStatus;
+type PopupTone = "info" | "success" | "warning" | "danger";
+
+interface FancyPopupButton {
+  text: string;
+  style?: "default" | "cancel" | "destructive";
+  onPress?: () => void | Promise<void>;
+}
+
+interface FancyPopupState {
+  title: string;
+  message: string;
+  tone?: PopupTone;
+  buttons?: FancyPopupButton[];
+}
+
+interface LastScanStatus {
+  title: string;
+  message: string;
+  tone: PopupTone;
+  sessionId: string;
+  checkedAt: string;
+}
 
 interface StudentProfile {
   name: string;
@@ -70,6 +99,7 @@ interface StudentCheckInLogItem {
 
 interface QrSessionPayload {
   sessionId: string;
+  serverUrl?: string;
   teacherName?: string;
   department?: string;
   course: string;
@@ -93,6 +123,26 @@ interface ExtendedSession {
   students: AuditedStudent[];
 }
 
+interface GroupedSessionPackage {
+  groupKey: string;
+  rosterId?: string;
+  cycleNumber: number;
+  cycleLimit: number;
+  course: string;
+  department?: string;
+  classSection: ClassSection;
+  latestSession: ExtendedSession;
+  allSessions: ExtendedSession[];
+}
+
+interface HotspotRequestLog {
+  id: string;
+  time: string;
+  studentName: string;
+  studentId: string;
+  outcome: string;
+}
+
 const STORAGE_SESSIONS_KEY = "@attendance_sessions_v1";
 const STORAGE_STUDENT_PROFILE_KEY = "@student_profile_v1";
 const STORAGE_STUDENT_LOG_KEY = "@student_checkin_log_v1";
@@ -100,11 +150,80 @@ const STORAGE_ONBOARDING_KEY = "@onboarding_completed_v1";
 const STORAGE_CLASS_SECTIONS_KEY = "@attendance_class_sections_v1";
 const STORAGE_STAFF_PROFILE_KEY = "@attendance_staff_profile_v1";
 const STORAGE_CYCLE_STATES_KEY = "@attendance_cycle_states_v1";
+const STORAGE_HOTSPOT_IP_KEY = "@attendance_hotspot_ip_v1";
 const DEFAULT_CLASS_SECTIONS: string[] = ["A", "B", "C", "D", "E", "F"];
-const QR_REFRESH_MS = 120_000; // 2 minutes
+const QR_REFRESH_MS = 300_000; // 5 minutes
+const HOTSPOT_SERVER_PORT = 8080;
+const DEFAULT_HOTSPOT_IP = "192.168.43.1";
 
 function createQrToken(): string {
   return Math.random().toString(36).slice(2, 8).toUpperCase();
+}
+
+function getSessionTimestamp(session: ExtendedSession): number {
+  const num = Number(session.id.replace("SES-", ""));
+  return Number.isFinite(num) ? num : 0;
+}
+
+function formatCreatedTimeLabel(session: ExtendedSession): string {
+  return session.createdAtTime?.trim() || "Recorded earlier";
+}
+
+function closePreviousSessions(list: ExtendedSession[]): ExtendedSession[] {
+  return list.map((s) => (s.isOpen ? { ...s, isOpen: false } : s));
+}
+
+function reindexStudents(list: AuditedStudent[]): AuditedStudent[] {
+  return list.map((st, idx) => ({ ...st, sn: idx + 1 }));
+}
+
+function deduplicateStudents(
+  list: { id: string; name: string; status?: AttendanceStatus }[],
+): AuditedStudent[] {
+  const seen = new Set<string>();
+  const out: AuditedStudent[] = [];
+  for (const st of list) {
+    const key = normalizeId(st.id) || normalizeName(st.name);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      sn: out.length + 1,
+      id: st.id.trim(),
+      name: st.name.trim(),
+      status: st.status ?? "Absent",
+      checkedInAt: null,
+      source: "manual",
+    });
+  }
+  return out;
+}
+
+function extractQueryParam(rawUrl: string | undefined, key: string): string {
+  if (!rawUrl || !rawUrl.includes("?")) return "";
+  const query = rawUrl.split("?")[1] || "";
+  for (const pair of query.split("&")) {
+    const [k, v] = pair.split("=");
+    if (decodeURIComponent(k || "") === key) {
+      return decodeURIComponent((v || "").replace(/\+/g, " ")).trim();
+    }
+  }
+  return "";
+}
+
+function sameStudentRow(a: AuditedStudent, b: AuditedStudent): boolean {
+  if (a.markedAt && b.markedAt) {
+    return a.markedAt === b.markedAt && a.id === b.id && a.name === b.name;
+  }
+  return a.sn === b.sn && a.id === b.id && a.name === b.name;
+}
+
+function namesRoughlyMatch(a: string, b: string): boolean {
+  const ta = normalizeName(a).split(/\s+/).filter(Boolean);
+  const tb = normalizeName(b).split(/\s+/).filter(Boolean);
+  if (!ta.length || !tb.length) return false;
+  const [small, big] = ta.length <= tb.length ? [ta, tb] : [tb, ta];
+  // every word of the shorter name must appear in the longer one
+  return small.every((t) => big.includes(t));
 }
 
 export default function Index() {
@@ -114,6 +233,31 @@ export default function Index() {
   const [showOnboarding, setShowOnboarding] = useState<boolean>(false);
   const [onboardingChecked, setOnboardingChecked] = useState<boolean>(false);
 
+  // Hotspot HTTP Server State
+  const [hotspotIp, setHotspotIp] = useState<string>(DEFAULT_HOTSPOT_IP);
+  const [serverRunning, setServerRunning] = useState<boolean>(false);
+  const [hotspotLogs, setHotspotLogs] = useState<HotspotRequestLog[]>([]);
+
+  // Fancy Pop-Up State
+  const [popup, setPopup] = useState<FancyPopupState | null>(null);
+  const [lastScanStatus, setLastScanStatus] = useState<LastScanStatus | null>(
+    null,
+  );
+
+  // Quick New Session Date Modal State
+  const [showQuickDateModal, setShowQuickDateModal] = useState<boolean>(false);
+  const [quickDept, setQuickDept] = useState<string>("");
+  const [quickCourse, setQuickCourse] = useState<string>("");
+  const [quickSection, setQuickSection] = useState<ClassSection>("D");
+  const [quickRosterId, setQuickRosterId] = useState<string | undefined>(
+    undefined,
+  );
+  const [quickCycleNum, setQuickCycleNum] = useState<number>(1);
+  const [quickStudents, setQuickStudents] = useState<AuditedStudent[]>([]);
+  const [quickMonth, setQuickMonth] = useState<EthiopianMonth>("Meskerem");
+  const [quickDay, setQuickDay] = useState<string>("01");
+  const [quickYear, setQuickYear] = useState<string>("2019");
+
   // Persisted Teacher & Department Head Profile
   const [staffProfile, setStaffProfile] = useState<StaffProfile>({
     teacherName: "",
@@ -121,7 +265,7 @@ export default function Index() {
   });
   const [staffSavedBanner, setStaffSavedBanner] = useState<boolean>(false);
 
-  // Configurable Cycle Length (1..20, max 20) & Cycle State per Roster
+  // Configurable Cycle Length (1..20) & Cycle State per Roster
   const [cycleLimitInput, setCycleLimitInput] = useState<string>("20");
   const [cycleStates, setCycleStates] = useState<
     Record<string, RosterCycleState>
@@ -141,7 +285,7 @@ export default function Index() {
   // Session Setup State
   const [department, setDepartment] = useState<string>("");
   const [course, setCourse] = useState<string>(
-    "CS 301 - Intro to Software Eng.",
+    "CP 301 - Intro to Compounding.",
   );
   const [classSection, setClassSection] = useState<string>("D");
   const [selectedRosterId, setSelectedRosterId] = useState<string | null>(null);
@@ -160,10 +304,11 @@ export default function Index() {
   const [showSavedRosterList, setShowSavedRosterList] =
     useState<boolean>(false);
 
-  // Transfer Student Modal State
+  // Transfer / Manual Student Modal State
   const [showTransferModal, setShowTransferModal] = useState<boolean>(false);
   const [transferId, setTransferId] = useState<string>("");
   const [transferName, setTransferName] = useState<string>("");
+  const [saveAddedToRoster, setSaveAddedToRoster] = useState<boolean>(true);
 
   // Student Check-In & Recovery Log State
   const [studentName, setStudentName] = useState<string>("");
@@ -176,16 +321,25 @@ export default function Index() {
   const [logSearchQuery, setLogSearchQuery] = useState<string>("");
   const [permission, requestPermission] = useCameraPermissions();
 
-  // Live List Filter State
+  // Live List Filter & Date Search State
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [dateSearchQuery, setDateSearchQuery] = useState<string>("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
 
-  // 2-Minute Rotating QR Token State
+  // 5-Minute Rotating QR Token State
   const [qrToken, setQrToken] = useState<string>(() => createQrToken());
   const [qrExpiresAt, setQrExpiresAt] = useState<number>(
     () => Date.now() + QR_REFRESH_MS,
   );
-  const [secondsLeft, setSecondsLeft] = useState<number>(120);
+  const [secondsLeft, setSecondsLeft] = useState<number>(300);
+
+  const openFancyPopup = useCallback((config: FancyPopupState) => {
+    setPopup({
+      tone: config.tone ?? "info",
+      buttons: config.buttons ?? [{ text: "Got It", style: "default" }],
+      ...config,
+    });
+  }, []);
 
   useEffect(() => {
     (async () => {
@@ -194,11 +348,20 @@ export default function Index() {
         setShowOnboarding(onboarded !== "true");
         setOnboardingChecked(true);
 
+        const savedHotspotIp = await AsyncStorage.getItem(
+          STORAGE_HOTSPOT_IP_KEY,
+        );
+        if (savedHotspotIp?.trim()) {
+          setHotspotIp(savedHotspotIp.trim());
+        }
+
         const savedSessions = await AsyncStorage.getItem(STORAGE_SESSIONS_KEY);
         if (savedSessions) {
           const parsed: ExtendedSession[] = JSON.parse(savedSessions);
-          setSessions(parsed);
-          if (parsed.length > 0) setActiveSessionId(parsed[0].id);
+          if (Array.isArray(parsed)) {
+            setSessions(parsed);
+            if (parsed.length > 0) setActiveSessionId(parsed[0].id);
+          }
         }
 
         const savedProfile = await AsyncStorage.getItem(
@@ -214,7 +377,9 @@ export default function Index() {
         const logsRaw = await AsyncStorage.getItem(STORAGE_STUDENT_LOG_KEY);
         if (logsRaw) {
           const parsedLogs: StudentCheckInLogItem[] = JSON.parse(logsRaw);
-          setStudentLogs(parsedLogs);
+          if (Array.isArray(parsedLogs)) {
+            setStudentLogs(parsedLogs);
+          }
         }
 
         const staffRaw = await AsyncStorage.getItem(STORAGE_STAFF_PROFILE_KEY);
@@ -228,13 +393,19 @@ export default function Index() {
 
         const cyclesRaw = await AsyncStorage.getItem(STORAGE_CYCLE_STATES_KEY);
         if (cyclesRaw) {
-          setCycleStates(JSON.parse(cyclesRaw));
+          const parsedCycles: Record<string, RosterCycleState> =
+            JSON.parse(cyclesRaw);
+          if (parsedCycles && typeof parsedCycles === "object") {
+            setCycleStates(parsedCycles);
+          }
         }
 
         const rostersRaw = await AsyncStorage.getItem(SAVED_ROSTERS_KEY);
         if (rostersRaw) {
           const parsedRosters: SavedRoster[] = JSON.parse(rostersRaw);
-          setSavedRosters(parsedRosters);
+          if (Array.isArray(parsedRosters)) {
+            setSavedRosters(parsedRosters);
+          }
         }
 
         const sectionsRaw = await AsyncStorage.getItem(
@@ -258,19 +429,509 @@ export default function Index() {
     [sessions, activeSessionId],
   );
 
+  const latestStateRef = useRef({
+    sessions,
+    activeSessionId,
+    cycleStates,
+    savedRosters,
+    studentLogs,
+  });
+  latestStateRef.current = {
+    sessions,
+    activeSessionId,
+    cycleStates,
+    savedRosters,
+    studentLogs,
+  };
+
+  // Serialize concurrent check-in writes to prevent race conditions
+  const checkinQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const enqueueCheckIn = useCallback(
+    <T,>(task: () => Promise<T>): Promise<T> => {
+      const next = checkinQueueRef.current.then(task, task);
+      checkinQueueRef.current = next.catch(() => undefined);
+      return next;
+    },
+    [],
+  );
+
+  const persistSessions = useCallback(
+    async (updated: ExtendedSession[]): Promise<void> => {
+      setSessions(updated);
+      latestStateRef.current.sessions = updated;
+      await AsyncStorage.setItem(STORAGE_SESSIONS_KEY, JSON.stringify(updated));
+    },
+    [],
+  );
+
+  const persistSavedRosters = useCallback(
+    async (nextList: SavedRoster[]): Promise<void> => {
+      setSavedRosters(nextList);
+      latestStateRef.current.savedRosters = nextList;
+      await AsyncStorage.setItem(SAVED_ROSTERS_KEY, JSON.stringify(nextList));
+    },
+    [],
+  );
+
+  const persistCycleStates = useCallback(
+    async (nextStates: Record<string, RosterCycleState>): Promise<void> => {
+      setCycleStates(nextStates);
+      latestStateRef.current.cycleStates = nextStates;
+      await AsyncStorage.setItem(
+        STORAGE_CYCLE_STATES_KEY,
+        JSON.stringify(nextStates),
+      );
+    },
+    [],
+  );
+
+  const recordHotspotLog = useCallback(
+    (entry: Omit<HotspotRequestLog, "id" | "time">) => {
+      const nowTime = new Date().toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+      setHotspotLogs((prev) => [
+        {
+          id: `HLOG-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          time: nowTime,
+          ...entry,
+        },
+        ...prev.slice(0, 29),
+      ]);
+    },
+    [],
+  );
+
+  const applyCheckInToSession = useCallback(
+    async (params: {
+      sessionId: string;
+      studentId: string;
+      studentName: string;
+      teacherName?: string;
+    }): Promise<{
+      ok: boolean;
+      code: number;
+      title: string;
+      message: string;
+      tone: PopupTone;
+      matchedName?: string;
+      matchedId?: string;
+      session?: ExtendedSession;
+    }> => {
+      return enqueueCheckIn(async () => {
+        const currentSessions = latestStateRef.current.sessions;
+        const targetSession =
+          currentSessions.find((s) => s.id === params.sessionId) ?? null;
+
+        if (!targetSession) {
+          return {
+            ok: false,
+            code: 404,
+            title: "Session Not Found",
+            message: "No matching active session was found.",
+            tone: "warning" as PopupTone,
+          };
+        }
+
+        if (!targetSession.isOpen || targetSession.isLocked) {
+          return {
+            ok: false,
+            code: 403,
+            title: "Session Closed",
+            message: "The teacher has closed or finalized this QR session.",
+            tone: "warning" as PopupTone,
+          };
+        }
+
+        const normalizedId = normalizeId(params.studentId);
+        const normalizedName = normalizeName(params.studentName);
+
+        const notOnList = {
+          ok: false,
+          code: 404,
+          title: "You're Not on the List",
+          message:
+            "Your ID and name were not found on this class list. Ask your teacher to add you, then scan again.",
+          tone: "warning" as PopupTone,
+        };
+        const mismatch = {
+          ok: false,
+          code: 422,
+          title: "Your ID & Name Doesn't Match",
+          message:
+            "The ID and name you entered don't belong to the same student on this list. Check them and try again.",
+          tone: "warning" as PopupTone,
+        };
+
+        let matchIndex = -1;
+
+        if (normalizedId) {
+          const idRow = targetSession.students.findIndex(
+            (st) => normalizeId(st.id) === normalizedId,
+          );
+          if (idRow === -1) return notOnList; // ID not in roster
+          if (
+            !normalizedName ||
+            !namesRoughlyMatch(
+              params.studentName,
+              targetSession.students[idRow].name,
+            )
+          ) {
+            return mismatch; // ID is real but name is wrong or missing
+          }
+          matchIndex = idRow;
+        } else {
+          // No ID typed: never accept
+          const nameExists =
+            normalizedName &&
+            targetSession.students.some((st) =>
+              namesRoughlyMatch(params.studentName, st.name),
+            );
+          return nameExists ? mismatch : notOnList;
+        }
+
+        const nowTime = new Date().toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+        });
+
+        const matchedStudent = targetSession.students[matchIndex];
+        if (matchedStudent.status === "Attended") {
+          return {
+            ok: false,
+            code: 409,
+            title: "Already Checked In",
+            message: `You're already checked in for this session, ${matchedStudent.name}. No need to scan again.`,
+            tone: "info" as PopupTone,
+          };
+        }
+
+        const updatedStudents: AuditedStudent[] = targetSession.students.map(
+          (st, idx) =>
+            idx === matchIndex
+              ? {
+                  ...st,
+                  status: "Attended" as AttendanceStatus,
+                  checkedInAt: nowTime,
+                  source: "qr",
+                  markedAt: new Date().toISOString(),
+                }
+              : st,
+        );
+
+        const updatedSessions = currentSessions.map((s) =>
+          s.id === targetSession.id ? { ...s, students: updatedStudents } : s,
+        );
+        await persistSessions(updatedSessions);
+
+        return {
+          ok: true,
+          code: 200,
+          title: "Attended Confirmed",
+          message: `${matchedStudent.name} (${matchedStudent.id}) marked Attended via QR. You can disconnect Wi-Fi now so the next student can join.`,
+          tone: "success" as PopupTone,
+          matchedName: matchedStudent.name,
+          matchedId: matchedStudent.id,
+          session: targetSession,
+        };
+      });
+    },
+    [enqueueCheckIn, persistSessions],
+  );
+
+  const resolveDefaultHotspotIp = useCallback(async (): Promise<string> => {
+    const saved = (await AsyncStorage.getItem(STORAGE_HOTSPOT_IP_KEY))?.trim();
+    if (saved) return saved;
+    return DEFAULT_HOTSPOT_IP;
+  }, []);
+
+  const startHotspotHttpServer = useCallback(async () => {
+    try {
+      bridge.stop();
+    } catch {}
+
+    const resolvedIp =
+      hotspotIp.trim() ||
+      (await resolveDefaultHotspotIp()) ||
+      DEFAULT_HOTSPOT_IP;
+    setHotspotIp(resolvedIp);
+    await AsyncStorage.setItem(STORAGE_HOTSPOT_IP_KEY, resolvedIp);
+
+    try {
+      bridge.start(
+        HOTSPOT_SERVER_PORT,
+        "hotspot-attendance",
+        async (req: {
+          type?: string;
+          url?: string;
+          postData?: unknown;
+          postBody?: unknown;
+          requestId?: string;
+        }) => {
+          const reqId = req.requestId;
+          if (!reqId) return;
+
+          const method = (req.type || "GET").toUpperCase();
+          const rawUrl = req.url || "/";
+          const path = rawUrl.split("?")[0];
+          const requestedSessionId = extractQueryParam(rawUrl, "sessionId");
+
+          const sendJson = (statusCode: number, payload: unknown) => {
+            bridge.respond(
+              reqId,
+              statusCode,
+              "application/json",
+              JSON.stringify(payload),
+            );
+          };
+
+          const {
+            sessions: currentSessions,
+            activeSessionId: currentActiveId,
+          } = latestStateRef.current;
+          const target = requestedSessionId
+            ? (currentSessions.find((s) => s.id === requestedSessionId) ?? null)
+            : (currentSessions.find((s) => s.id === currentActiveId) ?? null);
+
+          if (method === "GET" && path === "/status") {
+            sendJson(200, {
+              ok: true,
+              running: true,
+              found: Boolean(target),
+              sessionId: target?.id ?? null,
+              isOpen: Boolean(target?.isOpen && !target?.isLocked),
+            });
+            return;
+          }
+
+          if (method === "GET" && path === "/attendance") {
+            sendJson(200, {
+              ok: true,
+              sessionId: target?.id ?? null,
+              students: target?.students ?? [],
+            });
+            return;
+          }
+
+          if (method === "POST" && path === "/checkin") {
+            try {
+              const incoming = req.postData ?? req.postBody;
+              const rawBody =
+                typeof incoming === "string"
+                  ? incoming
+                  : incoming && typeof incoming === "object"
+                    ? JSON.stringify(incoming)
+                    : "";
+              const body = rawBody.trim() ? JSON.parse(rawBody) : {};
+              const sid = String(body.sessionId ?? "").trim();
+              const sId = String(body.studentId ?? "").trim();
+              const sName = String(body.studentName ?? "").trim();
+
+              if (!sid || (!sId && !sName)) {
+                sendJson(400, {
+                  ok: false,
+                  title: "Missing Details",
+                  message: "Session ID and Student ID or Name are required.",
+                  tone: "warning",
+                });
+                return;
+              }
+
+              const outcome = await applyCheckInToSession({
+                sessionId: sid,
+                studentId: sId,
+                studentName: sName,
+                teacherName: body.teacherName,
+              });
+
+              recordHotspotLog({
+                studentName: outcome.matchedName || sName || "Unknown",
+                studentId: outcome.matchedId || sId || "-",
+                outcome: outcome.title,
+              });
+
+              sendJson(outcome.code, {
+                ok: outcome.ok,
+                title: outcome.title,
+                message: outcome.message,
+                tone: outcome.tone,
+                matchedName: outcome.matchedName,
+                matchedId: outcome.matchedId,
+              });
+            } catch (err) {
+              const reason =
+                err instanceof Error ? err.message : "Invalid payload";
+              sendJson(400, {
+                ok: false,
+                title: "Invalid Request",
+                message: `Could not parse check-in payload (${reason}).`,
+                tone: "danger",
+              });
+            }
+            return;
+          }
+
+          sendJson(404, { ok: false, message: "Not Found" });
+        },
+      );
+      setServerRunning(true);
+    } catch (err) {
+      setServerRunning(false);
+      const msg =
+        err instanceof Error ? err.message : "Could not start hotspot server.";
+      openFancyPopup({
+        title: "Server Error",
+        message: msg,
+        tone: "danger",
+      });
+    }
+  }, [
+    applyCheckInToSession,
+    hotspotIp,
+    openFancyPopup,
+    recordHotspotLog,
+    resolveDefaultHotspotIp,
+  ]);
+
+  const stopHotspotHttpServer = useCallback(() => {
+    try {
+      bridge.stop();
+    } catch {}
+    setServerRunning(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopHotspotHttpServer();
+    };
+  }, [stopHotspotHttpServer]);
+
+  const handleSaveHotspotIp = async () => {
+    const cleaned = hotspotIp.trim() || DEFAULT_HOTSPOT_IP;
+    setHotspotIp(cleaned);
+    await AsyncStorage.setItem(STORAGE_HOTSPOT_IP_KEY, cleaned);
+    openFancyPopup({
+      title: "Hotspot IP Saved",
+      message: `QR codes will use http://${cleaned}:${HOTSPOT_SERVER_PORT} when server is active.`,
+      tone: "success",
+    });
+  };
+
+  // Ordered oldest-to-newest so Prev Session = older and Next Session = newer
+  const orderedCycleSessions = useMemo(() => {
+    if (!activeSession) return [];
+    const group = activeSession.rosterId
+      ? sessions.filter(
+          (s) =>
+            s.rosterId === activeSession.rosterId &&
+            (s.cycleNumber ?? 1) === (activeSession.cycleNumber ?? 1),
+        )
+      : sessions.filter(
+          (s) =>
+            s.course.trim().toLowerCase() ===
+              activeSession.course.trim().toLowerCase() &&
+            String(s.classSection) === String(activeSession.classSection),
+        );
+
+    return [...group].sort(
+      (a, b) => getSessionTimestamp(a) - getSessionTimestamp(b),
+    );
+  }, [activeSession, sessions]);
+
+  const activeSessionIndex = useMemo(() => {
+    if (!activeSession) return -1;
+    return orderedCycleSessions.findIndex((s) => s.id === activeSession.id);
+  }, [activeSession, orderedCycleSessions]);
+
+  const activeCycleTarget = useMemo(() => {
+    if (!activeSession) return clampCycleLimit(cycleLimitInput);
+    if (
+      activeSession.rosterId &&
+      cycleStates[activeSession.rosterId]?.cycleLimit
+    ) {
+      return clampCycleLimit(cycleStates[activeSession.rosterId].cycleLimit);
+    }
+    return clampCycleLimit(cycleLimitInput);
+  }, [activeSession, cycleStates, cycleLimitInput]);
+
+  const previousSession =
+    activeCycleTarget > 1 && activeSessionIndex > 0
+      ? orderedCycleSessions[activeSessionIndex - 1]
+      : null;
+
+  const nextSession =
+    activeCycleTarget > 1 &&
+    activeSessionIndex >= 0 &&
+    activeSessionIndex < orderedCycleSessions.length - 1
+      ? orderedCycleSessions[activeSessionIndex + 1]
+      : null;
+
+  const canCreateNextSession =
+    activeCycleTarget > 1 && orderedCycleSessions.length < activeCycleTarget;
+
+  const sessionDateListText = useMemo(() => {
+    if (orderedCycleSessions.length === 0) return "";
+    return orderedCycleSessions.map((s) => s.ethiopianDate).join(" • ");
+  }, [orderedCycleSessions]);
+
+  const groupedSessionPackages = useMemo<GroupedSessionPackage[]>(() => {
+    const map = new Map<string, ExtendedSession[]>();
+    for (const s of sessions) {
+      const cycleNum = s.cycleNumber ?? 1;
+      const key = s.rosterId
+        ? `ROSTER:${s.rosterId}:C${cycleNum}`
+        : `COURSE:${s.course.trim().toLowerCase()}:SEC:${String(s.classSection).toUpperCase()}:C${cycleNum}`;
+      const existing = map.get(key) ?? [];
+      existing.push(s);
+      map.set(key, existing);
+    }
+
+    const packages: GroupedSessionPackage[] = [];
+    map.forEach((groupSessions, groupKey) => {
+      const sortedDesc = [...groupSessions].sort(
+        (a, b) => getSessionTimestamp(b) - getSessionTimestamp(a),
+      );
+      const latest = sortedDesc[0];
+      const limit = latest.rosterId
+        ? clampCycleLimit(
+            cycleStates[latest.rosterId]?.cycleLimit ?? cycleLimitInput,
+          )
+        : clampCycleLimit(cycleLimitInput);
+      packages.push({
+        groupKey,
+        rosterId: latest.rosterId,
+        cycleNumber: latest.cycleNumber ?? 1,
+        cycleLimit: limit,
+        course: latest.course,
+        department: latest.department,
+        classSection: latest.classSection,
+        latestSession: latest,
+        allSessions: sortedDesc,
+      });
+    });
+
+    return packages.sort(
+      (a, b) =>
+        getSessionTimestamp(b.latestSession) -
+        getSessionTimestamp(a.latestSession),
+    );
+  }, [sessions, cycleStates, cycleLimitInput]);
+
   useEffect(() => {
     if (screen !== "qr" || !activeSession?.isOpen) return;
 
     let currentExpiry = Date.now() + QR_REFRESH_MS;
     setQrToken(createQrToken());
     setQrExpiresAt(currentExpiry);
-    setSecondsLeft(120);
+    setSecondsLeft(300);
 
     const refreshInterval = setInterval(() => {
       currentExpiry = Date.now() + QR_REFRESH_MS;
       setQrToken(createQrToken());
       setQrExpiresAt(currentExpiry);
-      setSecondsLeft(120);
+      setSecondsLeft(300);
     }, QR_REFRESH_MS);
 
     const countdownInterval = setInterval(() => {
@@ -287,58 +948,40 @@ export default function Index() {
     };
   }, [screen, activeSession?.id, activeSession?.isOpen]);
 
-  const persistSessions = async (updated: ExtendedSession[]): Promise<void> => {
-    setSessions(updated);
-    await AsyncStorage.setItem(STORAGE_SESSIONS_KEY, JSON.stringify(updated));
-  };
+  const appendStudentCheckInLog = useCallback(
+    async (params: {
+      session: ExtendedSession;
+      checkedInAt: string;
+      resolvedName: string;
+      resolvedId: string;
+      qrTeacherName?: string;
+    }): Promise<void> => {
+      const entry: StudentCheckInLogItem = {
+        id: `LOG-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        sessionId: params.session.id,
+        teacherName:
+          params.qrTeacherName?.trim() ||
+          staffProfile.teacherName.trim() ||
+          "Unlisted Teacher",
+        department: params.session.department,
+        course: params.session.course,
+        classSection: String(params.session.classSection),
+        ethiopianDate: params.session.ethiopianDate,
+        checkedInAt: params.checkedInAt,
+        studentName: params.resolvedName,
+        studentId: params.resolvedId,
+      };
 
-  const persistSavedRosters = async (
-    nextList: SavedRoster[],
-  ): Promise<void> => {
-    setSavedRosters(nextList);
-    await AsyncStorage.setItem(SAVED_ROSTERS_KEY, JSON.stringify(nextList));
-  };
-
-  const persistCycleStates = async (
-    nextStates: Record<string, RosterCycleState>,
-  ): Promise<void> => {
-    setCycleStates(nextStates);
-    await AsyncStorage.setItem(
-      STORAGE_CYCLE_STATES_KEY,
-      JSON.stringify(nextStates),
-    );
-  };
-
-  const appendStudentCheckInLog = async (params: {
-    session: ExtendedSession;
-    checkedInAt: string;
-    resolvedName: string;
-    resolvedId: string;
-    qrTeacherName?: string;
-  }): Promise<void> => {
-    const entry: StudentCheckInLogItem = {
-      id: `LOG-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      sessionId: params.session.id,
-      teacherName:
-        params.qrTeacherName?.trim() ||
-        staffProfile.teacherName.trim() ||
-        "Unlisted Teacher",
-      department: params.session.department,
-      course: params.session.course,
-      classSection: String(params.session.classSection),
-      ethiopianDate: params.session.ethiopianDate,
-      checkedInAt: params.checkedInAt,
-      studentName: params.resolvedName,
-      studentId: params.resolvedId,
-    };
-
-    const nextLogs = [entry, ...studentLogs];
-    setStudentLogs(nextLogs);
-    await AsyncStorage.setItem(
-      STORAGE_STUDENT_LOG_KEY,
-      JSON.stringify(nextLogs),
-    );
-  };
+      const nextLogs = [entry, ...latestStateRef.current.studentLogs];
+      latestStateRef.current.studentLogs = nextLogs;
+      setStudentLogs(nextLogs);
+      await AsyncStorage.setItem(
+        STORAGE_STUDENT_LOG_KEY,
+        JSON.stringify(nextLogs),
+      );
+    },
+    [staffProfile.teacherName],
+  );
 
   const handleSaveStaffProfile = async () => {
     const cleaned: StaffProfile = {
@@ -355,14 +998,17 @@ export default function Index() {
   };
 
   const getRosterCycleSessions = (rosterId: string): ExtendedSession[] => {
-    const cycleNum = cycleStates[rosterId]?.cycleNumber ?? 1;
-    return sessions.filter(
+    const currentCycles = latestStateRef.current.cycleStates;
+    const currentSessions = latestStateRef.current.sessions;
+    const cycleNum = currentCycles[rosterId]?.cycleNumber ?? 1;
+    return currentSessions.filter(
       (s) => s.rosterId === rosterId && (s.cycleNumber ?? 1) === cycleNum,
     );
   };
 
   const getRosterCycleInfo = (rosterId: string) => {
-    const state: RosterCycleState = cycleStates[rosterId] ?? {
+    const currentCycles = latestStateRef.current.cycleStates;
+    const state: RosterCycleState = currentCycles[rosterId] ?? {
       rosterId,
       cycleLimit: MAX_CYCLE_SESSIONS,
       cycleNumber: 1,
@@ -380,26 +1026,127 @@ export default function Index() {
     };
   };
 
-  const handleDeleteSession = (sessionId: string, label: string) => {
-    Alert.alert(
-      "Delete Session",
-      `Remove "${label}" and its attendance records to free storage?`,
-      [
+  const handleDeletePackage = (pkg: GroupedSessionPackage) => {
+    openFancyPopup({
+      title: "Delete Session List",
+      message: `Remove ${pkg.allSessions.length} session(s) for "${pkg.course}" (Class ${pkg.classSection})?`,
+      tone: "danger",
+      buttons: [
         { text: "Cancel", style: "cancel" },
         {
           text: "Delete",
           style: "destructive",
           onPress: async () => {
-            const updatedSessions = sessions.filter((s) => s.id !== sessionId);
-            await persistSessions(updatedSessions);
-
-            if (activeSessionId === sessionId) {
-              setActiveSessionId(updatedSessions[0]?.id ?? null);
+            const idsToRemove = new Set(pkg.allSessions.map((s) => s.id));
+            const currentSessions = latestStateRef.current.sessions;
+            const remaining = currentSessions.filter(
+              (s) => !idsToRemove.has(s.id),
+            );
+            await persistSessions(remaining);
+            if (activeSessionId && idsToRemove.has(activeSessionId)) {
+              setActiveSessionId(remaining[0]?.id ?? null);
+            }
+            if (!pkg.rosterId && !selectedRosterId) {
+              setUploadedStudents([]);
+              setUploadedFileName("");
             }
           },
         },
       ],
+    });
+  };
+
+  const handleClearSetupStudentDraft = () => {
+    openFancyPopup({
+      title: "Clear Student List",
+      message:
+        "Clear the currently selected/added students from Session Setup?",
+      tone: "warning",
+      buttons: [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Clear",
+          style: "destructive",
+          onPress: () => {
+            setSelectedRosterId(null);
+            setUploadedFileName("");
+            setUploadedStudents([]);
+          },
+        },
+      ],
+    });
+  };
+
+  const handleRemoveUploadedStudent = (student: AuditedStudent) => {
+    const nextList = reindexStudents(
+      uploadedStudents.filter((st) => !sameStudentRow(st, student)),
     );
+    setUploadedStudents(nextList);
+
+    if (nextList.length === 0 && !selectedRosterId) {
+      setUploadedFileName("");
+    }
+
+    if (selectedRosterId) {
+      const targetRoster = latestStateRef.current.savedRosters.find(
+        (r) => r.id === selectedRosterId,
+      );
+      if (targetRoster) {
+        const updatedRoster: SavedRoster = {
+          ...targetRoster,
+          students: nextList.map((st) => ({
+            id: st.id,
+            name: st.name,
+            status: "Absent",
+          })),
+        };
+        const updatedRosters = latestStateRef.current.savedRosters.map((r) =>
+          r.id === selectedRosterId ? updatedRoster : r,
+        );
+        void persistSavedRosters(updatedRosters);
+      }
+    }
+  };
+
+  const handleRemoveSessionStudent = async (student: AuditedStudent) => {
+    if (!activeSession) return;
+    if (activeSession.isLocked) {
+      openFancyPopup({
+        title: "Session Locked",
+        message: "This exported cycle session is locked and cannot be edited.",
+        tone: "warning",
+      });
+      return;
+    }
+
+    const updatedStudents = reindexStudents(
+      activeSession.students.filter((st) => !sameStudentRow(st, student)),
+    );
+
+    const updatedSessions = latestStateRef.current.sessions.map((s) =>
+      s.id === activeSession.id ? { ...s, students: updatedStudents } : s,
+    );
+    await persistSessions(updatedSessions);
+
+    if (activeSession.rosterId) {
+      const targetRoster = latestStateRef.current.savedRosters.find(
+        (r) => r.id === activeSession.rosterId,
+      );
+      if (targetRoster) {
+        const updatedRoster: SavedRoster = {
+          ...targetRoster,
+          students: updatedStudents.map((st) => ({
+            id: st.id,
+            name: st.name,
+            status: "Absent",
+          })),
+        };
+        const updatedRosters = latestStateRef.current.savedRosters.map((r) =>
+          r.id === activeSession.rosterId ? updatedRoster : r,
+        );
+        await persistSavedRosters(updatedRosters);
+      }
+    }
   };
 
   const syncTodayEthiopianDate = () => {
@@ -418,10 +1165,122 @@ export default function Index() {
     setScreen("setup");
   };
 
+  const openQuickNewSessionModal = () => {
+    if (!activeSession) return;
+    if (!canCreateNextSession) {
+      openFancyPopup({
+        title: "Single Session Limit",
+        message:
+          "Cycle Sessions Target is 1, so only one session exists for this cycle.",
+        tone: "warning",
+      });
+      return;
+    }
+
+    const today = getTodayEthiopian();
+    setQuickDept(activeSession.department?.trim() || "Not Specified");
+    setQuickCourse(activeSession.course);
+    setQuickSection(activeSession.classSection);
+    setQuickRosterId(activeSession.rosterId);
+    setQuickCycleNum(activeSession.cycleNumber ?? 1);
+
+    const matchedRoster = activeSession.rosterId
+      ? savedRosters.find((r) => r.id === activeSession.rosterId)
+      : undefined;
+
+    if (matchedRoster) {
+      setQuickStudents(deduplicateStudents(matchedRoster.students));
+    } else {
+      setQuickStudents(
+        deduplicateStudents(
+          activeSession.students.map((st) => ({
+            id: st.id,
+            name: st.name,
+            status: "Absent",
+          })),
+        ),
+      );
+    }
+
+    setQuickMonth(today.month);
+    setQuickDay(today.day);
+    setQuickYear(today.year);
+    setShowQuickDateModal(true);
+  };
+
+  const handleConfirmQuickNewSession = async () => {
+    const parsedDay = Number(quickDay.trim());
+    const parsedYear = Number(quickYear.trim());
+    if (
+      !quickMonth ||
+      !Number.isInteger(parsedDay) ||
+      parsedDay < 1 ||
+      parsedDay > 30 ||
+      !Number.isInteger(parsedYear) ||
+      parsedYear < 1900
+    ) {
+      openFancyPopup({
+        title: "Invalid Date",
+        message:
+          "Select an Ethiopian month and enter a valid Day (1–30) and Year (E.C.).",
+        tone: "warning",
+      });
+      return;
+    }
+
+    if (quickStudents.length === 0) {
+      openFancyPopup({
+        title: "No Students",
+        message: "This session list has no students to start a new session.",
+        tone: "warning",
+      });
+      return;
+    }
+
+    const ethiopianDate = formatEthiopianDate({
+      month: quickMonth,
+      day: String(parsedDay),
+      year: String(parsedYear),
+    });
+
+    const nowTime = new Date().toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+
+    const newSession: ExtendedSession = {
+      id: `SES-${Date.now()}`,
+      rosterId: quickRosterId,
+      cycleNumber: quickCycleNum,
+      department: quickDept === "Not Specified" ? undefined : quickDept,
+      course: quickCourse,
+      classSection: quickSection,
+      ethiopianDate,
+      createdAtTime: nowTime,
+      isOpen: true,
+      isLocked: false,
+      students: deduplicateStudents(quickStudents),
+    };
+
+    const currentSessions = latestStateRef.current.sessions;
+    const updated = [newSession, ...closePreviousSessions(currentSessions)];
+    await persistSessions(updated);
+    setActiveSessionId(newSession.id);
+    setShowQuickDateModal(false);
+    setQrToken(createQrToken());
+    setQrExpiresAt(Date.now() + QR_REFRESH_MS);
+    setSecondsLeft(300);
+    setScreen("qr");
+  };
+
   const handleAddClassSection = async () => {
     const cleaned = newClassInput.trim().toUpperCase();
     if (!cleaned) {
-      Alert.alert("Missing Section", "Enter a section label like G or H.");
+      openFancyPopup({
+        title: "Missing Section",
+        message: "Enter a section label like G or H.",
+        tone: "warning",
+      });
       return;
     }
 
@@ -439,53 +1298,28 @@ export default function Index() {
     setShowAddClassModal(false);
   };
 
-  const deduplicateStudents = (
-    list: { id: string; name: string; status?: AttendanceStatus }[],
-  ): AuditedStudent[] => {
-    const seen = new Set<string>();
-    const out: AuditedStudent[] = [];
-    for (const st of list) {
-      const key = normalizeId(st.id) || normalizeName(st.name);
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      out.push({
-        sn: out.length + 1,
-        id: st.id.trim(),
-        name: st.name.trim(),
-        status: st.status ?? "Absent",
-        checkedInAt: null,
-        source: "manual",
-      });
-    }
-    return out;
-  };
-
   const applySavedRoster = async (roster: SavedRoster) => {
     const chosenLimit = clampCycleLimit(cycleLimitInput);
-    const existingState = cycleStates[roster.id];
+    const existingState = latestStateRef.current.cycleStates[roster.id];
     const effectiveLimit = existingState
       ? clampCycleLimit(existingState.cycleLimit)
       : chosenLimit;
 
-    if (!existingState) {
-      await persistCycleStates({
-        ...cycleStates,
-        [roster.id]: {
-          rosterId: roster.id,
-          cycleLimit: effectiveLimit,
-          cycleNumber: 1,
-          isExported: false,
-        },
-      });
-    } else {
-      setCycleLimitInput(String(effectiveLimit));
-    }
+    setCycleLimitInput(String(effectiveLimit));
 
-    const cycleInfo = {
-      ...getRosterCycleInfo(roster.id),
-      cycleLimit: effectiveLimit,
-      isFull: getRosterCycleSessions(roster.id).length >= effectiveLimit,
+    const updatedStates: Record<string, RosterCycleState> = {
+      ...latestStateRef.current.cycleStates,
+      [roster.id]: {
+        rosterId: roster.id,
+        cycleLimit: effectiveLimit,
+        cycleNumber: existingState?.cycleNumber ?? 1,
+        isExported: existingState?.isExported ?? false,
+        lastExportedAt: existingState?.lastExportedAt,
+      },
     };
+    await persistCycleStates(updatedStates);
+
+    const cycleInfo = getRosterCycleInfo(roster.id);
 
     if (cycleInfo.isFull) {
       setCycleModalRoster(roster);
@@ -525,10 +1359,12 @@ export default function Index() {
 
       const cleanUniqueStudents = deduplicateStudents(parsed.students);
       if (cleanUniqueStudents.length === 0) {
-        Alert.alert(
-          "Empty File",
-          "No valid student rows with ID and Name were found after skipping blank rows/columns.",
-        );
+        openFancyPopup({
+          title: "Empty File",
+          message:
+            "No valid student rows with ID and Name were found after skipping blank rows/columns.",
+          tone: "warning",
+        });
         return;
       }
 
@@ -568,10 +1404,11 @@ export default function Index() {
         );
         await persistSavedRosters(nextList);
         await applySavedRoster(updatedRoster);
-        Alert.alert(
-          "Existing Roster Loaded",
-          `Matched "${updatedRoster.title}" (${cleanUniqueStudents.length} unique students) and kept its existing cycle progress.`,
-        );
+        openFancyPopup({
+          title: "Existing Roster Loaded",
+          message: `Matched "${updatedRoster.title}" (${cleanUniqueStudents.length} unique students) and kept its existing cycle progress.`,
+          tone: "success",
+        });
         return;
       }
 
@@ -596,7 +1433,7 @@ export default function Index() {
       const nextList = [newRoster, ...savedRosters];
       await persistSavedRosters(nextList);
       await persistCycleStates({
-        ...cycleStates,
+        ...latestStateRef.current.cycleStates,
         [newRoster.id]: {
           rosterId: newRoster.id,
           cycleLimit: limitForRoster,
@@ -610,27 +1447,37 @@ export default function Index() {
       setUploadedStudents(cleanUniqueStudents);
       setClassSection(detectedSec);
 
-      Alert.alert(
-        "Roster Saved",
-        `Saved "${newRoster.title}" (${cleanUniqueStudents.length} students) with a ${limitForRoster}-session cycle limit.`,
-      );
+      openFancyPopup({
+        title: "Roster Saved",
+        message: `Saved "${newRoster.title}" (${cleanUniqueStudents.length} students) with a ${limitForRoster}-session cycle limit.`,
+        tone: "success",
+      });
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Could not read Excel file.";
-      Alert.alert("Upload Failed", message);
+      openFancyPopup({
+        title: "Upload Failed",
+        message,
+        tone: "danger",
+      });
     }
   };
 
   const handleDeleteSavedRoster = async (rosterId: string) => {
-    const filteredRosters = savedRosters.filter((r) => r.id !== rosterId);
+    const filteredRosters = latestStateRef.current.savedRosters.filter(
+      (r) => r.id !== rosterId,
+    );
     await persistSavedRosters(filteredRosters);
 
-    const nextCycles = { ...cycleStates };
+    const nextCycles = { ...latestStateRef.current.cycleStates };
     delete nextCycles[rosterId];
     await persistCycleStates(nextCycles);
 
-    const remainingSessions = sessions.filter((s) => s.rosterId !== rosterId);
-    if (remainingSessions.length !== sessions.length) {
+    const currentSessions = latestStateRef.current.sessions;
+    const remainingSessions = currentSessions.filter(
+      (s) => s.rosterId !== rosterId,
+    );
+    if (remainingSessions.length !== currentSessions.length) {
       await persistSessions(remainingSessions);
       if (
         activeSessionId &&
@@ -649,10 +1496,11 @@ export default function Index() {
   const handleExportCycleReport = async (roster: SavedRoster) => {
     const cycleSessions = getRosterCycleSessions(roster.id);
     if (cycleSessions.length === 0) {
-      Alert.alert(
-        "No Sessions",
-        "There are no sessions to export for this cycle.",
-      );
+      openFancyPopup({
+        title: "No Sessions",
+        message: "There are no sessions to export for this cycle.",
+        tone: "warning",
+      });
       return;
     }
 
@@ -667,14 +1515,14 @@ export default function Index() {
       });
 
       if (shared) {
-        const currentState = cycleStates[roster.id] ?? {
+        const currentState = latestStateRef.current.cycleStates[roster.id] ?? {
           rosterId: roster.id,
           cycleLimit: clampCycleLimit(cycleLimitInput),
           cycleNumber: 1,
           isExported: false,
         };
         const updatedStates = {
-          ...cycleStates,
+          ...latestStateRef.current.cycleStates,
           [roster.id]: {
             ...currentState,
             isExported: true,
@@ -684,46 +1532,57 @@ export default function Index() {
         await persistCycleStates(updatedStates);
 
         const lockedIds = new Set(cycleSessions.map((s) => s.id));
-        const updatedSessions = sessions.map((s) =>
+        const updatedSessions = latestStateRef.current.sessions.map((s) =>
           lockedIds.has(s.id) ? { ...s, isLocked: true, isOpen: false } : s,
         );
         await persistSessions(updatedSessions);
 
-        Alert.alert(
-          "Report Exported",
-          "Export succeeded. You can now clean these cycle sessions and start the next cycle.",
-        );
+        openFancyPopup({
+          title: "Report Exported",
+          message:
+            "Export succeeded. You can now clean these cycle sessions and start the next cycle.",
+          tone: "success",
+        });
       }
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : "Could not export Excel report.";
-      Alert.alert("Export Failed", msg);
+      openFancyPopup({
+        title: "Export Failed",
+        message: msg,
+        tone: "danger",
+      });
     } finally {
       setIsExportingCycle(false);
     }
   };
 
-  const handleCleanExportedCycle = async (roster: SavedRoster) => {
+  const handleCleanExportedCycle = (roster: SavedRoster) => {
     const info = getRosterCycleInfo(roster.id);
     if (!info.isExported) {
-      Alert.alert(
-        "Export Required First",
-        "Please download/share the Excel report before cleaning this cycle.",
-      );
+      openFancyPopup({
+        title: "Export Required First",
+        message:
+          "Please download/share the Excel report before cleaning this cycle.",
+        tone: "warning",
+      });
       return;
     }
 
-    Alert.alert(
-      "Clean Sessions & Start Next Cycle",
-      `This will clear the ${info.count} exported sessions for "${roster.title}" and start Cycle ${info.cycleNumber + 1}. Your student list stays saved.`,
-      [
+    openFancyPopup({
+      title: "Clean Sessions & Start Next Cycle",
+      message: `This will clear the ${info.count} exported sessions for "${roster.title}" and start Cycle ${info.cycleNumber + 1}. Your student list stays saved.`,
+      tone: "danger",
+      buttons: [
         { text: "Cancel", style: "cancel" },
         {
           text: "Clean Now",
           style: "destructive",
           onPress: async () => {
             const idsToRemove = new Set(info.sessions.map((s) => s.id));
-            const remaining = sessions.filter((s) => !idsToRemove.has(s.id));
+            const remaining = latestStateRef.current.sessions.filter(
+              (s) => !idsToRemove.has(s.id),
+            );
             await persistSessions(remaining);
 
             if (activeSessionId && idsToRemove.has(activeSessionId)) {
@@ -733,7 +1592,7 @@ export default function Index() {
             const nextLimit = clampCycleLimit(cycleLimitInput);
             const nextCycleNum = info.cycleNumber + 1;
             await persistCycleStates({
-              ...cycleStates,
+              ...latestStateRef.current.cycleStates,
               [roster.id]: {
                 rosterId: roster.id,
                 cycleLimit: nextLimit,
@@ -748,14 +1607,15 @@ export default function Index() {
             setUploadedStudents(resetStudents);
             setCycleModalRoster(null);
 
-            Alert.alert(
-              "Cycle Cleaned",
-              `"${roster.title}" is now ready for Cycle ${nextCycleNum} (0 / ${nextLimit} sessions).`,
-            );
+            openFancyPopup({
+              title: "Cycle Cleaned",
+              message: `"${roster.title}" is now ready for Cycle ${nextCycleNum} (0 / ${nextLimit} sessions).`,
+              tone: "success",
+            });
           },
         },
       ],
-    );
+    });
   };
 
   const handleAddTransferStudent = async () => {
@@ -763,10 +1623,11 @@ export default function Index() {
     const cleanName = transferName.trim();
 
     if (!cleanName && !cleanId) {
-      Alert.alert(
-        "Missing Student Info",
-        "Enter a Student ID or Full Name for the transfer student.",
-      );
+      openFancyPopup({
+        title: "Missing Student Info",
+        message: "Enter a Student ID or Full Name for the transfer student.",
+        tone: "warning",
+      });
       return;
     }
 
@@ -779,10 +1640,12 @@ export default function Index() {
 
     if (activeSession && screen === "list") {
       if (activeSession.isLocked) {
-        Alert.alert(
-          "Session Locked",
-          "This exported cycle session is locked and cannot be edited.",
-        );
+        openFancyPopup({
+          title: "Session Locked",
+          message:
+            "This exported cycle session is locked and cannot be edited.",
+          tone: "warning",
+        });
         return;
       }
 
@@ -792,10 +1655,11 @@ export default function Index() {
         displayName,
       );
       if (duplicate) {
-        Alert.alert(
-          "Duplicate Student",
-          `${duplicate.name} (${duplicate.id}) is already in this session list.`,
-        );
+        openFancyPopup({
+          title: "Duplicate Student",
+          message: `${duplicate.name} (${duplicate.id}) is already in this session list.`,
+          tone: "warning",
+        });
         return;
       }
 
@@ -809,12 +1673,44 @@ export default function Index() {
         markedAt: new Date().toISOString(),
       };
 
-      const updatedSessions = sessions.map((s) =>
+      const updatedSessions = latestStateRef.current.sessions.map((s) =>
         s.id === activeSession.id
           ? { ...s, students: [...s.students, newStudent] }
           : s,
       );
       await persistSessions(updatedSessions);
+
+      if (saveAddedToRoster && activeSession.rosterId) {
+        const targetRoster = latestStateRef.current.savedRosters.find(
+          (r) => r.id === activeSession.rosterId,
+        );
+        if (targetRoster) {
+          const alreadyInRoster = findDuplicateStudent(
+            targetRoster.students.map((st, idx) => ({
+              ...st,
+              sn: idx + 1,
+              checkedInAt: null,
+              source: "manual" as const,
+            })),
+            tempId,
+            displayName,
+          );
+          if (!alreadyInRoster) {
+            const updatedRoster: SavedRoster = {
+              ...targetRoster,
+              students: [
+                ...targetRoster.students,
+                { id: tempId, name: displayName, status: "Absent" },
+              ],
+            };
+            await persistSavedRosters(
+              latestStateRef.current.savedRosters.map((r) =>
+                r.id === targetRoster.id ? updatedRoster : r,
+              ),
+            );
+          }
+        }
+      }
     } else {
       const duplicate = findDuplicateStudent(
         uploadedStudents,
@@ -822,10 +1718,11 @@ export default function Index() {
         displayName,
       );
       if (duplicate) {
-        Alert.alert(
-          "Duplicate Student",
-          `${duplicate.name} (${duplicate.id}) is already in the selected student list.`,
-        );
+        openFancyPopup({
+          title: "Duplicate Student",
+          message: `${duplicate.name} (${duplicate.id}) is already in the selected student list.`,
+          tone: "warning",
+        });
         return;
       }
 
@@ -837,25 +1734,123 @@ export default function Index() {
         checkedInAt: null,
         source: "manual",
       };
-      setUploadedStudents((prev) => [...prev, newStudent]);
+      const nextUploaded = [...uploadedStudents, newStudent];
+      setUploadedStudents(nextUploaded);
+
+      if (selectedRosterId) {
+        const targetRoster = latestStateRef.current.savedRosters.find(
+          (r) => r.id === selectedRosterId,
+        );
+        if (targetRoster && saveAddedToRoster) {
+          const updatedRoster: SavedRoster = {
+            ...targetRoster,
+            students: [
+              ...targetRoster.students,
+              { id: tempId, name: displayName, status: "Absent" },
+            ],
+          };
+          await persistSavedRosters(
+            latestStateRef.current.savedRosters.map((r) =>
+              r.id === targetRoster.id ? updatedRoster : r,
+            ),
+          );
+        }
+      } else if (saveAddedToRoster) {
+        const limitForRoster = clampCycleLimit(cycleLimitInput);
+        const rosterTitle =
+          course.trim() || `Class ${classSection} Manual Roster`;
+        const newRoster: SavedRoster = {
+          id: `ROSTER-${Date.now()}`,
+          title: rosterTitle,
+          fileName: `${rosterTitle} (Manual).xlsx`,
+          sheetName: "Roster",
+          department: department.trim() || undefined,
+          classSection,
+          createdAt: new Date().toISOString(),
+          students: nextUploaded.map((st) => ({
+            id: st.id,
+            name: st.name,
+            status: "Absent",
+          })),
+        };
+        await persistSavedRosters([
+          newRoster,
+          ...latestStateRef.current.savedRosters,
+        ]);
+        await persistCycleStates({
+          ...latestStateRef.current.cycleStates,
+          [newRoster.id]: {
+            rosterId: newRoster.id,
+            cycleLimit: limitForRoster,
+            cycleNumber: 1,
+            isExported: false,
+          },
+        });
+        setSelectedRosterId(newRoster.id);
+        setUploadedFileName(newRoster.fileName);
+      } else if (!uploadedFileName) {
+        setUploadedFileName("Manual Student Draft");
+      }
     }
 
     setTransferId("");
     setTransferName("");
     setShowTransferModal(false);
-    Alert.alert("Transfer Added", `${displayName} (${tempId}) added.`);
+    openFancyPopup({
+      title: "Student Added",
+      message: `${displayName} (${tempId}) added${saveAddedToRoster ? " and saved to List of Uploaded." : "."}`,
+      tone: "success",
+    });
   };
 
+  const parsedCycleInputNum = Number(cycleLimitInput.trim());
+  const isCycleLimitOverMax =
+    Number.isFinite(parsedCycleInputNum) &&
+    parsedCycleInputNum > MAX_CYCLE_SESSIONS;
+
   const handleCreateSessionQR = async () => {
+    if (isCycleLimitOverMax) {
+      openFancyPopup({
+        title: "Cycle Limit Too High",
+        message: `Cycle Sessions Target cannot be above ${MAX_CYCLE_SESSIONS}. Enter 1 to ${MAX_CYCLE_SESSIONS}.`,
+        tone: "warning",
+      });
+      return;
+    }
     if (!course.trim()) {
-      Alert.alert("Missing Course", "Please enter a course title.");
+      openFancyPopup({
+        title: "Missing Course",
+        message: "Please enter a course title.",
+        tone: "warning",
+      });
       return;
     }
     if (uploadedStudents.length === 0) {
-      Alert.alert(
-        "Missing Student List",
-        "Please select a saved roster or upload a student Excel (.xlsx) list first.",
-      );
+      openFancyPopup({
+        title: "Missing Student List",
+        message:
+          "Please select a saved roster, add a student, or upload a student Excel (.xlsx) list first.",
+        tone: "warning",
+      });
+      return;
+    }
+
+    const parsedDay = Number(ethDay.trim());
+    const parsedYear = Number(ethYear.trim());
+    if (
+      !ethMonth ||
+      !Number.isInteger(parsedDay) ||
+      parsedDay < 1 ||
+      parsedDay > 30 ||
+      !Number.isInteger(parsedYear) ||
+      parsedYear < 1900
+    ) {
+      openFancyPopup({
+        title: "Session Date Required",
+        message:
+          "Please select the Ethiopian month and enter a valid Day (1–30) and Year (E.C.) for this session date.",
+        tone: "warning",
+      });
       return;
     }
 
@@ -864,9 +1859,9 @@ export default function Index() {
 
     if (selectedRosterId) {
       const matchedRoster = savedRosters.find((r) => r.id === selectedRosterId);
-      const prevState = cycleStates[selectedRosterId];
+      const prevState = latestStateRef.current.cycleStates[selectedRosterId];
       const nextStates: Record<string, RosterCycleState> = {
-        ...cycleStates,
+        ...latestStateRef.current.cycleStates,
         [selectedRosterId]: {
           rosterId: selectedRosterId,
           cycleLimit: chosenLimit,
@@ -886,12 +1881,12 @@ export default function Index() {
 
     const ethiopianDate = formatEthiopianDate({
       month: ethMonth,
-      day: ethDay,
-      year: ethYear,
+      day: String(parsedDay),
+      year: String(parsedYear),
     });
 
     const cycleNumber = selectedRosterId
-      ? (cycleStates[selectedRosterId]?.cycleNumber ?? 1)
+      ? (latestStateRef.current.cycleStates[selectedRosterId]?.cycleNumber ?? 1)
       : 1;
 
     const nowTime = new Date().toLocaleTimeString([], {
@@ -913,21 +1908,29 @@ export default function Index() {
       students: deduplicateStudents(uploadedStudents),
     };
 
-    const updated = [newSession, ...sessions];
+    const updated = [
+      newSession,
+      ...closePreviousSessions(latestStateRef.current.sessions),
+    ];
     await persistSessions(updated);
     setActiveSessionId(newSession.id);
+    if (!serverRunning) {
+      await startHotspotHttpServer();
+    }
     setQrToken(createQrToken());
     setQrExpiresAt(Date.now() + QR_REFRESH_MS);
-    setSecondsLeft(120);
+    setSecondsLeft(300);
     setScreen("qr");
   };
 
   const handleSaveStudentProfile = async () => {
     if (!studentName.trim() || !studentId.trim()) {
-      Alert.alert(
-        "Required Fields",
-        "Please enter both your Full Name and Student ID before saving.",
-      );
+      openFancyPopup({
+        title: "Required Fields",
+        message:
+          "Please enter both your Full Name and Student ID before saving.",
+        tone: "warning",
+      });
       return;
     }
     const profile: StudentProfile = {
@@ -939,44 +1942,168 @@ export default function Index() {
       JSON.stringify(profile),
     );
     setProfileSaved(true);
-    Alert.alert(
-      "Saved",
-      "Your Name and Student ID are saved. Ready to scan QR.",
-    );
+    openFancyPopup({
+      title: "Profile Saved",
+      message: "Your Name and Student ID are saved. Ready to scan QR.",
+      tone: "success",
+    });
   };
 
-  const markStudentPresent = async (
-    sessionIdFromQr: string,
-    qrTeacherName?: string,
-  ) => {
-    const targetSession =
-      sessions.find((s) => s.id === sessionIdFromQr) ?? activeSession;
+  const recordScanStatus = useCallback(
+    (title: string, message: string, tone: PopupTone, sessionId: string) => {
+      setLastScanStatus({
+        title,
+        message,
+        tone,
+        sessionId,
+        checkedAt: new Date().toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+      });
+    },
+    [],
+  );
 
-    if (!targetSession) {
-      Alert.alert("Session Not Found", "No matching active session was found.");
+  const markStudentPresent = async (payload: Partial<QrSessionPayload>) => {
+    const sessionIdFromQr = String(payload.sessionId ?? "").trim();
+    const qrTeacherName = payload.teacherName;
+    const serverBaseUrl = payload.serverUrl?.trim();
+
+    if (serverBaseUrl) {
+      const baseUrl = serverBaseUrl.replace(/\/+$/, "");
+
+      // 1. Pre-check GET /status so students clearly see when a session is closed
+      const statusController = new AbortController();
+      const statusTimeout = setTimeout(() => statusController.abort(), 5000);
+      try {
+        const statusRes = await fetch(
+          `${baseUrl}/status?sessionId=${encodeURIComponent(sessionIdFromQr)}`,
+          { signal: statusController.signal },
+        );
+        clearTimeout(statusTimeout);
+        const statusData = await statusRes.json().catch(() => ({}));
+        if (
+          statusRes.ok &&
+          statusData.found !== false &&
+          statusData.isOpen === false
+        ) {
+          const msg =
+            "The teacher has closed this QR session. Check-ins are paused until reopened.";
+          recordScanStatus("Session Closed", msg, "warning", sessionIdFromQr);
+          openFancyPopup({
+            title: "Session Closed",
+            message: msg,
+            tone: "warning",
+          });
+          return;
+        }
+      } catch {
+        clearTimeout(statusTimeout);
+      }
+
+      // 2. Submit POST /checkin
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8000);
+      try {
+        const res = await fetch(`${baseUrl}/checkin`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sessionId: sessionIdFromQr,
+            studentId: studentId.trim(),
+            studentName: studentName.trim(),
+            teacherName: qrTeacherName,
+          }),
+          signal: controller.signal,
+        });
+        clearTimeout(timeout);
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.ok) {
+          const nowTime = new Date().toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+          });
+          const fallbackSession: ExtendedSession =
+            latestStateRef.current.sessions.find(
+              (s) => s.id === sessionIdFromQr,
+            ) ?? {
+              id: sessionIdFromQr,
+              course: payload.course || "Class Session",
+              classSection: (payload.classSection || "A") as ClassSection,
+              ethiopianDate: payload.ethiopianDate || "",
+              isOpen: true,
+              students: [],
+            };
+          await appendStudentCheckInLog({
+            session: fallbackSession,
+            checkedInAt: nowTime,
+            resolvedName: data.matchedName || studentName.trim() || "Student",
+            resolvedId: data.matchedId || studentId.trim() || "-",
+            qrTeacherName: qrTeacherName ?? scannedTeacherName,
+          });
+          const title = data.title || "Attended Confirmed";
+          const message =
+            data.message ||
+            "Marked Attended! You can disconnect Wi-Fi now so the next student can join.";
+          const tone = (data.tone as PopupTone) || "success";
+          recordScanStatus(title, message, tone, sessionIdFromQr);
+          openFancyPopup({ title, message, tone });
+          return;
+        }
+
+        const title =
+          res.status === 403
+            ? "Session Closed"
+            : data.title || "Check-In Rejected";
+        const message =
+          data.message ||
+          (res.status === 403
+            ? "The teacher has closed this QR session."
+            : "Could not mark attendance. Check hotspot Wi-Fi connection and session status.");
+        const tone = (data.tone as PopupTone) || "warning";
+        recordScanStatus(title, message, tone, sessionIdFromQr);
+        openFancyPopup({ title, message, tone });
+        return;
+      } catch (err) {
+        clearTimeout(timeout);
+        const errDetail = err instanceof Error ? err.message : String(err);
+        const message = `Could not reach ${baseUrl}/checkin (${errDetail}). Make sure you are connected to the teacher's hotspot Wi-Fi.`;
+        recordScanStatus(
+          "Hotspot Unreachable",
+          message,
+          "warning",
+          sessionIdFromQr,
+        );
+        openFancyPopup({
+          title: "Hotspot Unreachable",
+          message,
+          tone: "warning",
+        });
+        return;
+      }
+    }
+
+    const outcome = await applyCheckInToSession({
+      sessionId: sessionIdFromQr,
+      studentId,
+      studentName,
+      teacherName: qrTeacherName,
+    });
+
+    if (!outcome.ok) {
+      recordScanStatus(
+        outcome.title,
+        outcome.message,
+        outcome.tone,
+        sessionIdFromQr,
+      );
+      openFancyPopup({
+        title: outcome.title,
+        message: outcome.message,
+        tone: outcome.tone,
+      });
       return;
-    }
-    if (!targetSession.isOpen || targetSession.isLocked) {
-      Alert.alert(
-        "Session Closed",
-        "The teacher has closed or finalized this QR session.",
-      );
-      return;
-    }
-
-    const normalizedId = normalizeId(studentId);
-    const normalizedName = normalizeName(studentName);
-
-    let matchIndex = -1;
-    if (normalizedId) {
-      matchIndex = targetSession.students.findIndex(
-        (st) => normalizeId(st.id) === normalizedId,
-      );
-    }
-    if (matchIndex === -1 && normalizedName) {
-      matchIndex = targetSession.students.findIndex(
-        (st) => normalizeName(st.name) === normalizedName,
-      );
     }
 
     const nowTime = new Date().toLocaleTimeString([], {
@@ -984,87 +2111,56 @@ export default function Index() {
       minute: "2-digit",
     });
 
-    if (matchIndex === -1) {
-      const flaggedStudent: AuditedStudent = {
-        sn: targetSession.students.length + 1,
-        id: studentId.trim() || `CHK-${Date.now().toString().slice(-4)}`,
-        name: `${studentName.trim() || "Student"} (Check Spelling/ID)`,
-        status: "Attended",
-        checkedInAt: nowTime,
-        source: "qr",
-        markedAt: new Date().toISOString(),
-      };
-      const updatedSessions = sessions.map((s) =>
-        s.id === targetSession.id
-          ? { ...s, students: [...s.students, flaggedStudent] }
-          : s,
-      );
-      await persistSessions(updatedSessions);
+    if (outcome.session) {
       await appendStudentCheckInLog({
-        session: targetSession,
+        session: outcome.session,
         checkedInAt: nowTime,
-        resolvedName: studentName.trim() || "Student",
-        resolvedId: studentId.trim() || flaggedStudent.id,
+        resolvedName: outcome.matchedName || studentName.trim() || "Student",
+        resolvedId: outcome.matchedId || studentId.trim() || "-",
         qrTeacherName: qrTeacherName ?? scannedTeacherName,
       });
-      setActiveSessionId(targetSession.id);
-      Alert.alert(
-        "Recorded for Review ⚠️",
-        `Marked Attended via QR and added to Class ${targetSession.classSection} for teacher review.`,
-        [{ text: "View List", onPress: () => setScreen("list") }],
-      );
-      return;
     }
 
-    const matchedStudent = targetSession.students[matchIndex];
-    const updatedStudents: AuditedStudent[] = targetSession.students.map(
-      (st, idx) =>
-        idx === matchIndex
-          ? {
-              ...st,
-              status: "Attended" as AttendanceStatus,
-              checkedInAt: nowTime,
-              source: "qr",
-              markedAt: new Date().toISOString(),
-            }
-          : st,
+    recordScanStatus(
+      outcome.title,
+      outcome.message,
+      outcome.tone,
+      sessionIdFromQr,
     );
-
-    const updatedSessions = sessions.map((s) =>
-      s.id === targetSession.id ? { ...s, students: updatedStudents } : s,
-    );
-
-    await persistSessions(updatedSessions);
-    await appendStudentCheckInLog({
-      session: targetSession,
-      checkedInAt: nowTime,
-      resolvedName: matchedStudent.name,
-      resolvedId: matchedStudent.id,
-      qrTeacherName: qrTeacherName ?? scannedTeacherName,
+    openFancyPopup({
+      title: outcome.title,
+      message: outcome.message,
+      tone: outcome.tone,
+      buttons: [
+        {
+          text: "View List",
+          style: "default",
+          onPress: () => {
+            setActiveSessionId(sessionIdFromQr);
+            setScreen("list");
+          },
+        },
+      ],
     });
-    setActiveSessionId(targetSession.id);
-    Alert.alert(
-      "Attended ✅",
-      `${matchedStudent.name} (${matchedStudent.id}) marked Attended via QR.`,
-      [{ text: "View List", onPress: () => setScreen("list") }],
-    );
   };
 
   const handleOpenScanner = async () => {
     if (!studentName.trim() && !studentId.trim()) {
-      Alert.alert(
-        "Enter Details First",
-        "Please enter your Name or Student ID and tap Save first.",
-      );
+      openFancyPopup({
+        title: "Enter Details First",
+        message: "Please enter your Name or Student ID and tap Save first.",
+        tone: "warning",
+      });
       return;
     }
     if (!permission?.granted) {
       const res = await requestPermission();
       if (!res.granted) {
-        Alert.alert(
-          "Permission Needed",
-          "Camera permission is required to scan QR codes.",
-        );
+        openFancyPopup({
+          title: "Permission Needed",
+          message: "Camera permission is required to scan QR codes.",
+          tone: "warning",
+        });
         return;
       }
     }
@@ -1080,36 +2176,50 @@ export default function Index() {
     try {
       const payload = JSON.parse(data) as Partial<QrSessionPayload>;
       if (!payload?.sessionId) {
-        Alert.alert(
-          "Invalid QR",
-          "This QR code is not a valid class session code.",
-        );
+        openFancyPopup({
+          title: "Invalid QR",
+          message: "This QR code is not a valid class session code.",
+          tone: "danger",
+        });
         return;
       }
       if (
         typeof payload.expiresAt === "number" &&
         Date.now() > payload.expiresAt
       ) {
-        Alert.alert(
+        recordScanStatus(
           "Expired QR Code",
-          "This QR code expired because it refreshes every 2 minutes. Scan the current QR displayed by your teacher.",
+          "This QR code expired because it refreshes every 5 minutes.",
+          "warning",
+          payload.sessionId,
         );
+        openFancyPopup({
+          title: "Expired QR Code",
+          message:
+            "This QR code expired because it refreshes every 5 minutes. Scan the current QR displayed by your teacher.",
+          tone: "warning",
+        });
         return;
       }
       setScannedTeacherName(payload.teacherName ?? "");
-      void markStudentPresent(payload.sessionId, payload.teacherName);
+      void markStudentPresent(payload);
     } catch {
-      Alert.alert("Invalid QR", "Could not read session data from QR code.");
+      openFancyPopup({
+        title: "Invalid QR",
+        message: "Could not read session data from QR code.",
+        tone: "danger",
+      });
     }
   };
 
   const cycleStudentStatus = async (student: AuditedStudent) => {
     if (!activeSession) return;
     if (activeSession.isLocked) {
-      Alert.alert(
-        "Session Locked",
-        "This cycle report has already been exported and locked.",
-      );
+      openFancyPopup({
+        title: "Session Locked",
+        message: "This cycle report has already been exported and locked.",
+        tone: "warning",
+      });
       return;
     }
 
@@ -1119,7 +2229,7 @@ export default function Index() {
 
     const updatedStudents: AuditedStudent[] = activeSession.students.map(
       (st) =>
-        st.id === student.id && st.sn === student.sn
+        sameStudentRow(st, student)
           ? {
               ...st,
               status: nextStatus,
@@ -1137,7 +2247,7 @@ export default function Index() {
           : st,
     );
 
-    const updatedSessions = sessions.map((s) =>
+    const updatedSessions = latestStateRef.current.sessions.map((s) =>
       s.id === activeSession.id ? { ...s, students: updatedStudents } : s,
     );
     await persistSessions(updatedSessions);
@@ -1145,7 +2255,7 @@ export default function Index() {
 
   const toggleSessionOpen = async () => {
     if (!activeSession || activeSession.isLocked) return;
-    const updatedSessions = sessions.map((s) =>
+    const updatedSessions = latestStateRef.current.sessions.map((s) =>
       s.id === activeSession.id ? { ...s, isOpen: !s.isOpen } : s,
     );
     await persistSessions(updatedSessions);
@@ -1171,7 +2281,11 @@ export default function Index() {
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : "Could not export Excel file.";
-      Alert.alert("Export Failed", msg);
+      openFancyPopup({
+        title: "Export Failed",
+        message: msg,
+        tone: "danger",
+      });
     }
   };
 
@@ -1193,6 +2307,14 @@ export default function Index() {
     () => (activeSession ? analyzeSessionIntegrity(activeSession) : null),
     [activeSession],
   );
+
+  const matchingDateSessions = useMemo(() => {
+    const q = dateSearchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return orderedCycleSessions.filter((s) =>
+      s.ethiopianDate.toLowerCase().includes(q),
+    );
+  }, [dateSearchQuery, orderedCycleSessions]);
 
   const filteredStudents = useMemo(() => {
     if (!activeSession) return [];
@@ -1226,7 +2348,7 @@ export default function Index() {
       return (
         <View style={[styles.badge, { backgroundColor: COLORS.attendedBg }]}>
           <Text style={[styles.badgeText, { color: COLORS.attendedText }]}>
-            ✅ Attended{student.source === "qr" ? " • QR" : ""}
+            ✅ Attended{student.source === "qr" ? " • QR" : " • Manual"}
           </Text>
         </View>
       );
@@ -1263,9 +2385,15 @@ export default function Index() {
     );
   }
 
+  const cleanHostIp = hotspotIp.trim() || DEFAULT_HOTSPOT_IP;
+  const hotspotServerUrl = serverRunning
+    ? `http://${cleanHostIp}:${HOTSPOT_SERVER_PORT}`
+    : undefined;
+
   const qrPayload: QrSessionPayload | null = activeSession
     ? {
         sessionId: activeSession.id,
+        serverUrl: hotspotServerUrl,
         teacherName: staffProfile.teacherName.trim() || undefined,
         department: activeSession.department,
         course: activeSession.course,
@@ -1277,6 +2405,50 @@ export default function Index() {
     : null;
 
   const currentCycleLimit = clampCycleLimit(cycleLimitInput);
+  const trimmedCycleStr = cycleLimitInput.trim();
+  const parsedCycleNum = Number(trimmedCycleStr);
+  const hasValidLiveCycleInput =
+    trimmedCycleStr.length > 0 &&
+    Number.isInteger(parsedCycleNum) &&
+    parsedCycleNum >= 1 &&
+    parsedCycleNum <= MAX_CYCLE_SESSIONS;
+
+  const liveCycleLimit = hasValidLiveCycleInput
+    ? parsedCycleNum
+    : currentCycleLimit;
+
+  const popupMeta = (() => {
+    switch (popup?.tone) {
+      case "success":
+        return {
+          icon: "checkmark-circle" as const,
+          bg: COLORS.attendedBg,
+          color: COLORS.attendedText,
+          tag: "SUCCESS",
+        };
+      case "warning":
+        return {
+          icon: "warning" as const,
+          bg: COLORS.excusedBg,
+          color: COLORS.excusedText,
+          tag: "NOTICE",
+        };
+      case "danger":
+        return {
+          icon: "alert-circle" as const,
+          bg: COLORS.absentBg,
+          color: COLORS.absentText,
+          tag: "ACTION",
+        };
+      default:
+        return {
+          icon: "sparkles" as const,
+          bg: COLORS.lightblue,
+          color: COLORS.textPrimary,
+          tag: "INFO",
+        };
+    }
+  })();
 
   return (
     <SafeAreaView
@@ -1329,10 +2501,30 @@ export default function Index() {
           >
             <View style={sharedStyles.headerRow}>
               <Text style={sharedStyles.headerTitle}>Teacher Dashboard</Text>
-              <TouchableOpacity onPress={() => setShowOnboarding(true)}>
-                <Text style={styles.introbtn}>✦</Text>
-              </TouchableOpacity>
+              <View
+                style={{ flexDirection: "row", gap: 8, alignItems: "center" }}
+              >
+                <TouchableOpacity
+                  style={styles.hotspotChipBtn}
+                  onPress={() => setScreen("hotspot")}
+                >
+                  <Ionicons
+                    name="wifi"
+                    size={14}
+                    color={
+                      serverRunning ? COLORS.attendedText : COLORS.textPrimary
+                    }
+                  />
+                  <Text style={styles.hotspotChipText}>
+                    {serverRunning ? "Server ON" : "Hotspot Setup"}
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity onPress={() => setShowOnboarding(true)}>
+                  <Text style={styles.introbtn}>✦</Text>
+                </TouchableOpacity>
+              </View>
             </View>
+
             <View style={sharedStyles.card}>
               <Text style={sharedStyles.subtitle}>Course overview summary</Text>
               <Text style={[sharedStyles.pageTitle, { marginTop: 4 }]}>
@@ -1343,7 +2535,10 @@ export default function Index() {
               <View style={styles.termChip}>
                 <Text style={styles.termChipText}>
                   Active Term: {ethYear} E.C. • Cycle Limit: {currentCycleLimit}{" "}
-                  (Max {MAX_CYCLE_SESSIONS})
+                  (Max {MAX_CYCLE_SESSIONS}) • Hotspot:{" "}
+                  {serverRunning
+                    ? `${cleanHostIp}:${HOTSPOT_SERVER_PORT}`
+                    : "Off"}
                 </Text>
               </View>
 
@@ -1385,6 +2580,7 @@ export default function Index() {
                 </Text>
               </TouchableOpacity>
             </View>
+
             <Text style={styles.sectionHeading}>Your Classes</Text>
             <View style={styles.classGrid}>
               {classSections.map((sec) => (
@@ -1403,10 +2599,11 @@ export default function Index() {
                 <Text style={styles.classChipText}>+ Add Class</Text>
               </TouchableOpacity>
             </View>
+
             <Text style={[styles.sectionHeading, { marginTop: 18 }]}>
               Recent Sessions (Ethiopian Calendar)
             </Text>
-            {sessions.length === 0 ? (
+            {groupedSessionPackages.length === 0 ? (
               <View style={sharedStyles.card}>
                 <Text style={sharedStyles.subtitle}>
                   No sessions yet. Tap &ldquo;New Attendance Session&rdquo;
@@ -1414,37 +2611,39 @@ export default function Index() {
                 </Text>
               </View>
             ) : (
-              sessions.map((item) => {
-                const att = item.students.filter(
+              groupedSessionPackages.map((pkg) => {
+                const latest = pkg.latestSession;
+                const att = latest.students.filter(
                   (s) => s.status === "Attended",
                 ).length;
-                const abs = item.students.filter(
+                const abs = latest.students.filter(
                   (s) => s.status === "Absent",
                 ).length;
-                const exc = item.students.filter(
+                const exc = latest.students.filter(
                   (s) => s.status === "Excused",
                 ).length;
-                const integrity = analyzeSessionIntegrity(item);
+                const integrity = analyzeSessionIntegrity(latest);
 
                 return (
                   <View
-                    key={item.id}
+                    key={pkg.groupKey}
                     style={[sharedStyles.card, styles.sessionCardRow]}
                   >
                     <TouchableOpacity
                       style={{ flex: 1 }}
                       onPress={() => {
-                        setActiveSessionId(item.id);
+                        setActiveSessionId(latest.id);
                         setScreen("list");
                       }}
                     >
                       <Text style={styles.sessionCardTitle}>
-                        {item.ethiopianDate} • Class {item.classSection}
-                        {item.isLocked ? " 🔒" : ""}
+                        {pkg.course} • Class {pkg.classSection}
+                        {latest.isLocked ? " 🔒" : ""}
                       </Text>
                       <Text style={sharedStyles.subtitle}>
-                        {item.department ? `${item.department} • ` : ""}
-                        {item.course}
+                        {pkg.department ? `${pkg.department} • ` : ""}
+                        {pkg.allSessions.length}/{pkg.cycleLimit} session(s) •
+                        Latest: {latest.ethiopianDate}
                       </Text>
                       <View style={styles.miniStatsRow}>
                         <Text
@@ -1471,12 +2670,7 @@ export default function Index() {
                     </TouchableOpacity>
                     <TouchableOpacity
                       hitSlop={8}
-                      onPress={() =>
-                        handleDeleteSession(
-                          item.id,
-                          `${item.course} (${item.ethiopianDate})`,
-                        )
-                      }
+                      onPress={() => handleDeletePackage(pkg)}
                       style={styles.sessionDeleteBtn}
                     >
                       <Ionicons
@@ -1489,16 +2683,18 @@ export default function Index() {
                 );
               })
             )}
-            {activeSession && (
+
+            {groupedSessionPackages.length > 0 && (
               <TouchableOpacity
                 style={[sharedStyles.secondaryBtn, { marginTop: 8 }]}
-                onPress={() => setScreen("list")}
+                onPress={() => setScreen("sessions")}
               >
                 <Text style={sharedStyles.secondaryBtnText}>
                   View Current Class Attendance List
                 </Text>
               </TouchableOpacity>
             )}
+
             <View style={styles.guideSection}>
               <View style={styles.guideHeaderRow}>
                 <Ionicons
@@ -1530,27 +2726,29 @@ export default function Index() {
                   {
                     num: "3",
                     icon: "calendar-outline" as const,
-                    doText: "Verify the Ethiopian Calendar date (E.C.) first.",
+                    doText:
+                      "Fill the exact Ethiopian Calendar date (E.C.) for each session day.",
                     dontText: "Leave an outdated date on saved records.",
                   },
                   {
                     num: "4",
                     icon: "qr-code-outline" as const,
-                    doText: "Display the session QR clearly for seat scanning.",
+                    doText:
+                      "Open Hotspot Wi-Fi, start the server, and have students disconnect after confirmation.",
                     dontText: "Reuse an old QR code from an earlier class.",
                   },
                   {
                     num: "5",
                     icon: "person-outline" as const,
                     doText:
-                      "Have students save their Name & ID once before scanning.",
+                      "Have students save their Name & ID once before scanning (one scan per session).",
                     dontText: "Allow check-ins with blank student profiles.",
                   },
                   {
                     num: "6",
                     icon: "checkmark-done-outline" as const,
                     doText:
-                      "Review Attended, Absent & Excused statuses or add transfers live.",
+                      "Tap a student's badge to manually check in students without smartphones.",
                     dontText: "Forget excused absences before closing.",
                   },
                   {
@@ -1627,6 +2825,238 @@ export default function Index() {
         </View>
       )}
 
+      {screen === "hotspot" && (
+        <ScrollView
+          style={sharedStyles.container}
+          contentContainerStyle={{ paddingBottom: 28 }}
+          showsVerticalScrollIndicator={false}
+        >
+          <View style={sharedStyles.headerRow}>
+            <TouchableOpacity onPress={() => setScreen("dashboard")}>
+              <Text style={styles.backBtn}>‹ Dashboard</Text>
+            </TouchableOpacity>
+            <Text style={sharedStyles.headerTitle}>Hotspot Server Setup</Text>
+            <View style={{ width: 64 }} />
+          </View>
+
+          <View style={sharedStyles.card}>
+            <View style={styles.dateHeaderRow}>
+              <Text style={sharedStyles.cardLabel}>Server Status</Text>
+              <View
+                style={[
+                  styles.badge,
+                  {
+                    backgroundColor: serverRunning
+                      ? COLORS.liveBg
+                      : COLORS.absentBg,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.badgeText,
+                    {
+                      color: serverRunning
+                        ? COLORS.liveText
+                        : COLORS.absentText,
+                    },
+                  ]}
+                >
+                  {serverRunning ? "RUNNING" : "STOPPED"}
+                </Text>
+              </View>
+            </View>
+
+            <Text style={sharedStyles.subtitle}>
+              Endpoint: http://{cleanHostIp}:{HOTSPOT_SERVER_PORT} (Defaults to{" "}
+              {DEFAULT_HOTSPOT_IP} when hotspot/server starts; no internet
+              required)
+            </Text>
+
+            <Text style={[sharedStyles.cardLabel, { marginTop: 14 }]}>
+              Teacher Hotspot IP Address (Optional Override)
+            </Text>
+            <Text style={[sharedStyles.subtitle, { marginBottom: 6 }]}>
+              Automatically defaults to {DEFAULT_HOTSPOT_IP} when started if
+              left blank, or pick/enter another address below.
+            </Text>
+            <TextInput
+              style={sharedStyles.input}
+              value={hotspotIp}
+              onChangeText={setHotspotIp}
+              placeholder={DEFAULT_HOTSPOT_IP}
+              keyboardType="numeric"
+            />
+
+            <View style={[styles.pillWrap, { marginTop: 10 }]}>
+              {["192.168.43.1", "172.20.10.1", "192.168.137.1"].map((ipOpt) => (
+                <TouchableOpacity
+                  key={ipOpt}
+                  style={[
+                    styles.sectionPill,
+                    cleanHostIp === ipOpt && styles.sectionPillSelected,
+                  ]}
+                  onPress={() => setHotspotIp(ipOpt)}
+                >
+                  <Text
+                    style={[
+                      styles.sectionPillText,
+                      cleanHostIp === ipOpt && styles.sectionPillTextSelected,
+                    ]}
+                  >
+                    {ipOpt}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+
+            <View style={{ flexDirection: "row", gap: 10, marginTop: 14 }}>
+              <TouchableOpacity
+                style={[sharedStyles.secondaryBtn, { flex: 1 }]}
+                onPress={() => void handleSaveHotspotIp()}
+              >
+                <Text style={sharedStyles.secondaryBtnText}>Save IP</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[sharedStyles.primaryBtn, { flex: 1 }]}
+                onPress={() =>
+                  serverRunning
+                    ? stopHotspotHttpServer()
+                    : void startHotspotHttpServer()
+                }
+              >
+                <Text style={sharedStyles.primaryBtnText}>
+                  {serverRunning ? "Stop Server" : "Start Server"}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          <View style={sharedStyles.card}>
+            <Text style={sharedStyles.cardLabel}>
+              Recent Student Check-In Activity ({hotspotLogs.length})
+            </Text>
+            <Text style={[sharedStyles.subtitle, { marginBottom: 10 }]}>
+              Shows incoming student check-ins received over hotspot HTTP. Have
+              students disconnect after confirmation so the next group can join.
+            </Text>
+            {hotspotLogs.length === 0 ? (
+              <Text style={sharedStyles.subtitle}>
+                No student check-in requests received yet.
+              </Text>
+            ) : (
+              hotspotLogs.map((entry) => (
+                <View
+                  key={entry.id}
+                  style={{
+                    paddingVertical: 8,
+                    borderTopWidth: 1,
+                    borderTopColor: COLORS.border,
+                  }}
+                >
+                  <Text style={styles.studentNameText}>
+                    {entry.studentName} ({entry.studentId})
+                  </Text>
+                  <Text style={sharedStyles.subtitle}>
+                    {entry.outcome} • {entry.time}
+                  </Text>
+                </View>
+              ))
+            )}
+          </View>
+        </ScrollView>
+      )}
+
+      {screen === "sessions" && (
+        <ScrollView
+          style={sharedStyles.container}
+          contentContainerStyle={{ paddingBottom: 24 }}
+          showsVerticalScrollIndicator={false}
+        >
+          <View style={sharedStyles.headerRow}>
+            <TouchableOpacity onPress={() => setScreen("dashboard")}>
+              <Text style={styles.backBtn}>‹ Back</Text>
+            </TouchableOpacity>
+            <Text style={sharedStyles.headerTitle}>Session Lists</Text>
+            <View style={{ width: 40 }} />
+          </View>
+
+          <Text style={[sharedStyles.subtitle, { marginBottom: 12 }]}>
+            Same-course lists are grouped once. Tap a list to open Live
+            Attendance.
+          </Text>
+
+          {groupedSessionPackages.length === 0 ? (
+            <View style={sharedStyles.card}>
+              <Text style={sharedStyles.subtitle}>
+                No session lists available yet.
+              </Text>
+            </View>
+          ) : (
+            groupedSessionPackages.map((pkg) => {
+              const latest = pkg.latestSession;
+              const att = latest.students.filter(
+                (s) => s.status === "Attended",
+              ).length;
+              const abs = latest.students.filter(
+                (s) => s.status === "Absent",
+              ).length;
+              const exc = latest.students.filter(
+                (s) => s.status === "Excused",
+              ).length;
+
+              return (
+                <View
+                  key={pkg.groupKey}
+                  style={[sharedStyles.card, styles.sessionCardRow]}
+                >
+                  <TouchableOpacity
+                    style={{ flex: 1 }}
+                    onPress={() => {
+                      setActiveSessionId(latest.id);
+                      setDateSearchQuery("");
+                      setScreen("list");
+                    }}
+                  >
+                    <Text style={styles.sessionCardTitle}>
+                      {pkg.course} • Class {pkg.classSection}
+                    </Text>
+                    <Text style={sharedStyles.subtitle}>
+                      {pkg.allSessions.length}/{pkg.cycleLimit} day(s) •{" "}
+                      {pkg.allSessions.map((s) => s.ethiopianDate).join(" • ")}
+                    </Text>
+                    <View style={styles.miniStatsRow}>
+                      <Text
+                        style={{ color: COLORS.attendedText, fontSize: 12 }}
+                      >
+                        ✅ {att} attended
+                      </Text>
+                      <Text style={{ color: COLORS.absentText, fontSize: 12 }}>
+                        ❌ {abs} absent
+                      </Text>
+                      <Text style={{ color: COLORS.excusedText, fontSize: 12 }}>
+                        ⚠️ {exc} excused
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    hitSlop={8}
+                    onPress={() => handleDeletePackage(pkg)}
+                    style={styles.sessionDeleteBtn}
+                  >
+                    <Ionicons
+                      name="trash-outline"
+                      size={18}
+                      color={COLORS.absentText}
+                    />
+                  </TouchableOpacity>
+                </View>
+              );
+            })
+          )}
+        </ScrollView>
+      )}
+
       {screen === "setup" && (
         <ScrollView
           style={sharedStyles.container}
@@ -1669,13 +3099,16 @@ export default function Index() {
               style={sharedStyles.input}
               value={cycleLimitInput}
               onChangeText={setCycleLimitInput}
-              onBlur={() =>
-                setCycleLimitInput(String(clampCycleLimit(cycleLimitInput)))
-              }
               keyboardType="number-pad"
               maxLength={2}
               placeholder="20"
             />
+            {isCycleLimitOverMax && (
+              <Text style={styles.auditWarningText}>
+                ⚠️ Target cannot be above {MAX_CYCLE_SESSIONS}. Enter{" "}
+                {MAX_CYCLE_SESSIONS} or less to enable Create List QR.
+              </Text>
+            )}
           </View>
 
           <View style={sharedStyles.card}>
@@ -1715,7 +3148,7 @@ export default function Index() {
           <View style={sharedStyles.card}>
             <View style={styles.dateHeaderRow}>
               <Text style={sharedStyles.cardLabel}>
-                Date (Ethiopian Calendar)
+                Session Date (Ethiopian Calendar — Required)
               </Text>
               <TouchableOpacity onPress={syncTodayEthiopianDate}>
                 <Text style={styles.todayLink}>Today</Text>
@@ -1756,6 +3189,7 @@ export default function Index() {
                   onChangeText={setEthDay}
                   keyboardType="number-pad"
                   maxLength={2}
+                  placeholder="e.g. 08"
                 />
               </View>
               <View style={{ flex: 1 }}>
@@ -1766,6 +3200,7 @@ export default function Index() {
                   onChangeText={setEthYear}
                   keyboardType="number-pad"
                   maxLength={4}
+                  placeholder="e.g. 2019"
                 />
               </View>
             </View>
@@ -1774,9 +3209,20 @@ export default function Index() {
           <View style={sharedStyles.card}>
             <View style={styles.dateHeaderRow}>
               <Text style={sharedStyles.cardLabel}>Student List</Text>
-              <TouchableOpacity onPress={() => setShowTransferModal(true)}>
-                <Text style={styles.todayLink}>+ Add Student</Text>
-              </TouchableOpacity>
+              <View style={{ flexDirection: "row", gap: 12 }}>
+                {uploadedStudents.length > 0 && (
+                  <TouchableOpacity onPress={handleClearSetupStudentDraft}>
+                    <Text
+                      style={[styles.todayLink, { color: COLORS.absentText }]}
+                    >
+                      Clear
+                    </Text>
+                  </TouchableOpacity>
+                )}
+                <TouchableOpacity onPress={() => setShowTransferModal(true)}>
+                  <Text style={styles.todayLink}>+ Add Student</Text>
+                </TouchableOpacity>
+              </View>
             </View>
             <TouchableOpacity
               style={styles.uploadBox}
@@ -1791,18 +3237,49 @@ export default function Index() {
                 {uploadedStudents.length > 0
                   ? `${uploadedStudents.length} students ready • ${
                       selectedRosterId
-                        ? `${getRosterCycleInfo(selectedRosterId).count} / ${
-                            getRosterCycleInfo(selectedRosterId).cycleLimit
-                          } sessions`
-                        : `Cycle limit: ${currentCycleLimit}`
+                        ? `${getRosterCycleInfo(selectedRosterId).count} / ${liveCycleLimit} sessions`
+                        : `Cycle limit: ${liveCycleLimit}`
                     }`
-                  : `Tap to choose from ${savedRosters.length} saved list(s) or upload new`}
+                  : `Tap to choose from ${savedRosters.length} saved list(s) or upload new • Target: ${liveCycleLimit}`}
               </Text>
             </TouchableOpacity>
+
+            {uploadedStudents.length > 0 && (
+              <View style={{ marginTop: 12 }}>
+                {uploadedStudents.map((st, idx) => (
+                  <View
+                    key={`${st.sn}-${st.id}-${idx}`}
+                    style={styles.draftStudentRow}
+                  >
+                    <View style={{ flex: 1, paddingRight: 8 }}>
+                      <Text style={styles.studentNameText}>
+                        {st.sn}. {st.name}
+                      </Text>
+                      <Text style={sharedStyles.subtitle}>{st.id}</Text>
+                    </View>
+                    <TouchableOpacity
+                      hitSlop={8}
+                      onPress={() => handleRemoveUploadedStudent(st)}
+                    >
+                      <Ionicons
+                        name="trash-outline"
+                        size={18}
+                        color={COLORS.absentText}
+                      />
+                    </TouchableOpacity>
+                  </View>
+                ))}
+              </View>
+            )}
           </View>
 
           <TouchableOpacity
-            style={[sharedStyles.primaryBtn, { marginBottom: 24 }]}
+            disabled={isCycleLimitOverMax}
+            style={[
+              sharedStyles.primaryBtn,
+              { marginBottom: 24 },
+              isCycleLimitOverMax && { opacity: 0.4 },
+            ]}
             onPress={() => void handleCreateSessionQR()}
           >
             <Text style={sharedStyles.primaryBtnText}>Create List QR</Text>
@@ -1852,26 +3329,52 @@ export default function Index() {
           </Text>
 
           <View style={[sharedStyles.card, styles.qrContainer]}>
-            <QRCode
-              key={`${qrPayload.sessionId}-${qrPayload.token}`}
-              value={JSON.stringify(qrPayload)}
-              size={220}
-              color={COLORS.textPrimary}
-              backgroundColor={COLORS.white}
-            />
-            <Text style={[sharedStyles.subtitle, { marginTop: 14 }]}>
-              Students: Scan this code to check in
-            </Text>
-            <Text
-              style={[
-                sharedStyles.subtitle,
-                { marginTop: 4, fontWeight: "700", color: COLORS.textPrimary },
-              ]}
-            >
-              {activeSession.isOpen
-                ? `Refreshes every 2 min • Next in ${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")}`
-                : "Session closed — QR scanning paused"}
-            </Text>
+            {activeSession.isOpen ? (
+              <>
+                <QRCode
+                  key={`${qrPayload.sessionId}-${qrPayload.token}`}
+                  value={JSON.stringify(qrPayload)}
+                  size={220}
+                  color={COLORS.textPrimary}
+                  backgroundColor={COLORS.white}
+                />
+                <Text style={[sharedStyles.subtitle, { marginTop: 14 }]}>
+                  Connect to teacher hotspot Wi-Fi &amp; scan to check in
+                </Text>
+                <Text
+                  style={[
+                    sharedStyles.subtitle,
+                    {
+                      marginTop: 4,
+                      fontWeight: "700",
+                      color: COLORS.textPrimary,
+                    },
+                  ]}
+                >
+                  {`Refreshes every 5 min • Next in ${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")}`}
+                </Text>
+              </>
+            ) : (
+              <View style={{ alignItems: "center", paddingVertical: 20 }}>
+                <Ionicons
+                  name="lock-closed"
+                  size={44}
+                  color={COLORS.absentText}
+                />
+                <Text style={[styles.modalTitle, { marginTop: 12 }]}>
+                  Session Is Closed
+                </Text>
+                <Text
+                  style={[
+                    sharedStyles.subtitle,
+                    { textAlign: "center", marginTop: 6 },
+                  ]}
+                >
+                  QR scanning is paused. Students who scan will see Session
+                  Closed until reopened.
+                </Text>
+              </View>
+            )}
           </View>
 
           <View style={[sharedStyles.card, styles.checkInRow]}>
@@ -1910,9 +3413,51 @@ export default function Index() {
           <View style={{ marginTop: 10, marginBottom: 16 }}>
             <Text style={sharedStyles.pageTitle}>Student Check-In</Text>
             <Text style={sharedStyles.subtitle}>
-              Enter your name and ID, save, then scan your teacher&apos;s QR
+              Enter your name and ID, save, connect to teacher hotspot Wi-Fi,
+              then scan QR
             </Text>
           </View>
+
+          {lastScanStatus && (
+            <View
+              style={[
+                sharedStyles.card,
+                {
+                  borderColor:
+                    lastScanStatus.tone === "success"
+                      ? COLORS.attendedText
+                      : lastScanStatus.tone === "warning"
+                        ? COLORS.excusedText
+                        : COLORS.border,
+                  marginBottom: 12,
+                },
+              ]}
+            >
+              <View style={styles.dateHeaderRow}>
+                <Text
+                  style={[
+                    styles.studentNameText,
+                    {
+                      color:
+                        lastScanStatus.tone === "success"
+                          ? COLORS.attendedText
+                          : lastScanStatus.tone === "warning"
+                            ? COLORS.excusedText
+                            : COLORS.textPrimary,
+                    },
+                  ]}
+                >
+                  {lastScanStatus.title}
+                </Text>
+                <Text style={sharedStyles.subtitle}>
+                  {lastScanStatus.checkedAt}
+                </Text>
+              </View>
+              <Text style={sharedStyles.subtitle}>
+                {lastScanStatus.message}
+              </Text>
+            </View>
+          )}
 
           <View style={sharedStyles.card}>
             <Text style={sharedStyles.cardLabel}>Student Full Name</Text>
@@ -2013,7 +3558,9 @@ export default function Index() {
             <TouchableOpacity onPress={() => setScreen("dashboard")}>
               <Text style={styles.backBtn}>‹ Back</Text>
             </TouchableOpacity>
-            <View style={{ flexDirection: "row", gap: 14 }}>
+            <View
+              style={{ flexDirection: "row", gap: 12, alignItems: "center" }}
+            >
               <TouchableOpacity onPress={() => setShowTransferModal(true)}>
                 <Text style={styles.backBtn}>+ Transfer</Text>
               </TouchableOpacity>
@@ -2024,18 +3571,139 @@ export default function Index() {
           </View>
 
           <Text style={sharedStyles.pageTitle}>Live Attendance</Text>
-          <Text style={[sharedStyles.subtitle, { marginBottom: 8 }]}>
+          <Text style={[sharedStyles.subtitle, { marginBottom: 4 }]}>
             {activeSession.ethiopianDate} • {activeSession.course} • Class{" "}
             {activeSession.classSection}
           </Text>
+          <Text
+            style={[
+              sharedStyles.subtitle,
+              { marginBottom: 4, fontWeight: "600", color: COLORS.textPrimary },
+            ]}
+          >
+            Created at: {formatCreatedTimeLabel(activeSession)}
+          </Text>
+          <Text style={[sharedStyles.subtitle, { marginBottom: 6 }]}>
+            Tap any student badge for manual check-in or status toggle; tap
+            trash to remove a student.
+          </Text>
+
+          {orderedCycleSessions.length > 0 && (
+            <Text style={[sharedStyles.subtitle, { marginBottom: 4 }]}>
+              Days ({orderedCycleSessions.length}/{activeCycleTarget}):{" "}
+              {sessionDateListText}
+            </Text>
+          )}
 
           {activeIntegrity && (
-            <Text style={[sharedStyles.subtitle, { marginBottom: 10 }]}>
+            <Text style={[sharedStyles.subtitle, { marginBottom: 8 }]}>
               Audit: {activeIntegrity.qrCount} QR •{" "}
               {activeIntegrity.manualCount} Manual (
               {activeIntegrity.manualAbsentCount} manual Absent)
             </Text>
           )}
+
+          <TextInput
+            style={[sharedStyles.input, { marginBottom: 8 }]}
+            value={dateSearchQuery}
+            onChangeText={setDateSearchQuery}
+            placeholder="Search session by date (e.g. Tahsas 08)..."
+          />
+          {dateSearchQuery.trim().length > 0 && (
+            <View style={{ marginBottom: 8, gap: 6 }}>
+              {matchingDateSessions.length === 0 ? (
+                <Text style={sharedStyles.subtitle}>
+                  No session found for &ldquo;{dateSearchQuery.trim()}&rdquo;.
+                </Text>
+              ) : (
+                matchingDateSessions.map((dSession) => (
+                  <TouchableOpacity
+                    key={dSession.id}
+                    onPress={() => {
+                      setActiveSessionId(dSession.id);
+                      setDateSearchQuery("");
+                    }}
+                    style={[
+                      styles.sectionPill,
+                      dSession.id === activeSession.id &&
+                        styles.sectionPillSelected,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.sectionPillText,
+                        dSession.id === activeSession.id &&
+                          styles.sectionPillTextSelected,
+                      ]}
+                    >
+                      Open {dSession.ethiopianDate} (
+                      {
+                        dSession.students.filter(
+                          (st) => st.status === "Attended",
+                        ).length
+                      }
+                      /{dSession.students.length} attended)
+                    </Text>
+                  </TouchableOpacity>
+                ))
+              )}
+            </View>
+          )}
+
+          <View
+            style={{
+              flexDirection: "row",
+              justifyContent: "space-between",
+              alignItems: "center",
+              marginBottom: 10,
+              gap: 8,
+            }}
+          >
+            <TouchableOpacity
+              disabled={!previousSession}
+              onPress={() => {
+                if (previousSession) setActiveSessionId(previousSession.id);
+              }}
+              style={[
+                styles.sectionPill,
+                { flex: 1, alignItems: "center", paddingHorizontal: 8 },
+                !previousSession && { opacity: 0.35 },
+              ]}
+            >
+              <Text style={styles.sectionPillText}>‹ Prev Session</Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              disabled={!nextSession}
+              onPress={() => {
+                if (nextSession) setActiveSessionId(nextSession.id);
+              }}
+              style={[
+                styles.sectionPill,
+                { flex: 1, alignItems: "center", paddingHorizontal: 8 },
+                !nextSession && { opacity: 0.35 },
+              ]}
+            >
+              <Text style={styles.sectionPillText}>Next Session ›</Text>
+            </TouchableOpacity>
+
+            {activeCycleTarget > 1 && (
+              <TouchableOpacity
+                disabled={!canCreateNextSession}
+                onPress={openQuickNewSessionModal}
+                style={[
+                  styles.sectionPill,
+                  styles.sectionPillSelected,
+                  { flex: 1, alignItems: "center", paddingHorizontal: 8 },
+                  !canCreateNextSession && { opacity: 0.35 },
+                ]}
+              >
+                <Text style={styles.sectionPillTextSelected}>
+                  + New Session
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
 
           <TouchableOpacity
             style={[sharedStyles.primaryBtn, { marginBottom: 12 }]}
@@ -2084,7 +3752,7 @@ export default function Index() {
 
           <FlatList
             data={filteredStudents}
-            keyExtractor={(item) => `${item.sn}-${item.id}`}
+            keyExtractor={(item, index) => `${item.sn}-${item.id}-${index}`}
             showsVerticalScrollIndicator={false}
             contentContainerStyle={{ paddingBottom: 24 }}
             renderItem={({ item }) => (
@@ -2100,14 +3768,231 @@ export default function Index() {
                       : ""}
                   </Text>
                 </View>
-                <TouchableOpacity onPress={() => void cycleStudentStatus(item)}>
-                  {renderStatusBadge(item)}
-                </TouchableOpacity>
+                <View
+                  style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+                >
+                  <TouchableOpacity
+                    onPress={() => void cycleStudentStatus(item)}
+                  >
+                    {renderStatusBadge(item)}
+                  </TouchableOpacity>
+                  {!activeSession.isLocked && (
+                    <TouchableOpacity
+                      hitSlop={8}
+                      onPress={() => void handleRemoveSessionStudent(item)}
+                    >
+                      <Ionicons
+                        name="trash-outline"
+                        size={18}
+                        color={COLORS.absentText}
+                      />
+                    </TouchableOpacity>
+                  )}
+                </View>
               </View>
             )}
           />
         </View>
       )}
+
+      {/* Fancy New Session Date Pop-Up */}
+      <Modal
+        visible={showQuickDateModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowQuickDateModal(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.fancyModalCard}>
+            <View style={styles.fancyBadgeRow}>
+              <View
+                style={[
+                  styles.fancyTagPill,
+                  { backgroundColor: COLORS.lightblue },
+                ]}
+              >
+                <Ionicons
+                  name="calendar"
+                  size={14}
+                  color={COLORS.textPrimary}
+                />
+                <Text style={styles.fancyTagText}>NEW CYCLE SESSION</Text>
+              </View>
+              <Text style={sharedStyles.subtitle}>Class {quickSection}</Text>
+            </View>
+
+            <Text style={[styles.modalTitle, { marginTop: 10 }]}>
+              Schedule Next Session Date
+            </Text>
+            <Text style={styles.modalSubtitle}>
+              Department and course are locked to this list. Pick the Ethiopian
+              date to launch QR.
+            </Text>
+
+            <View style={styles.lockedFieldBox}>
+              <Text style={styles.lockedFieldLabel}>DEPARTMENT (LOCKED)</Text>
+              <Text style={styles.lockedFieldValue}>{quickDept}</Text>
+            </View>
+
+            <View style={[styles.lockedFieldBox, { marginTop: 8 }]}>
+              <Text style={styles.lockedFieldLabel}>COURSE (LOCKED)</Text>
+              <Text style={styles.lockedFieldValue}>{quickCourse}</Text>
+            </View>
+
+            <View style={[styles.dateHeaderRow, { marginTop: 14 }]}>
+              <Text style={sharedStyles.cardLabel}>Session Date (E.C.)</Text>
+              <TouchableOpacity
+                onPress={() => {
+                  const today = getTodayEthiopian();
+                  setQuickMonth(today.month);
+                  setQuickDay(today.day);
+                  setQuickYear(today.year);
+                }}
+              >
+                <Text style={styles.todayLink}>Today</Text>
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={{ marginBottom: 10 }}
+            >
+              {ETHIOPIAN_MONTHS.map((m) => (
+                <TouchableOpacity
+                  key={m}
+                  style={[
+                    styles.monthChip,
+                    quickMonth === m && styles.sectionPillSelected,
+                  ]}
+                  onPress={() => setQuickMonth(m)}
+                >
+                  <Text
+                    style={[
+                      styles.sectionPillText,
+                      quickMonth === m && styles.sectionPillTextSelected,
+                    ]}
+                  >
+                    {m}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+
+            <View style={{ flexDirection: "row", gap: 10 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={sharedStyles.subtitle}>Day (1–30)</Text>
+                <TextInput
+                  style={[sharedStyles.input, { marginTop: 4 }]}
+                  value={quickDay}
+                  onChangeText={setQuickDay}
+                  keyboardType="number-pad"
+                  maxLength={2}
+                  placeholder="08"
+                />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={sharedStyles.subtitle}>Year (E.C.)</Text>
+                <TextInput
+                  style={[sharedStyles.input, { marginTop: 4 }]}
+                  value={quickYear}
+                  onChangeText={setQuickYear}
+                  keyboardType="number-pad"
+                  maxLength={4}
+                  placeholder="2019"
+                />
+              </View>
+            </View>
+
+            <View style={styles.fancyActionRow}>
+              <TouchableOpacity
+                style={styles.fancyCloseBtn}
+                onPress={() => setShowQuickDateModal(false)}
+              >
+                <Text style={styles.fancyCloseBtnText}>Close</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.fancyConfirmBtn}
+                onPress={() => void handleConfirmQuickNewSession()}
+              >
+                <Text style={styles.fancyConfirmBtnText}>Confirm</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Universal Fancy Pop-Up Modal */}
+      <Modal
+        visible={popup !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setPopup(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.fancyModalCard}>
+            <View style={styles.fancyBadgeRow}>
+              <View
+                style={[styles.fancyTagPill, { backgroundColor: popupMeta.bg }]}
+              >
+                <Ionicons
+                  name={popupMeta.icon}
+                  size={15}
+                  color={popupMeta.color}
+                />
+                <Text style={[styles.fancyTagText, { color: popupMeta.color }]}>
+                  {popupMeta.tag}
+                </Text>
+              </View>
+            </View>
+
+            <Text style={[styles.modalTitle, { marginTop: 10 }]}>
+              {popup?.title}
+            </Text>
+            <Text
+              style={[styles.modalSubtitle, { lineHeight: 19, marginTop: 6 }]}
+            >
+              {popup?.message}
+            </Text>
+
+            <View style={[styles.fancyActionRow, { marginTop: 16 }]}>
+              {(popup?.buttons ?? [{ text: "OK", style: "default" }]).map(
+                (btn, idx) => {
+                  const isCancel = btn.style === "cancel";
+                  const isDestructive = btn.style === "destructive";
+                  return (
+                    <TouchableOpacity
+                      key={`${btn.text}-${idx}`}
+                      style={[
+                        isCancel
+                          ? styles.fancyCloseBtn
+                          : isDestructive
+                            ? styles.fancyDestructiveBtn
+                            : styles.fancyConfirmBtn,
+                      ]}
+                      onPress={() => {
+                        const action = btn.onPress;
+                        setPopup(null);
+                        if (action) void action();
+                      }}
+                    >
+                      <Text
+                        style={[
+                          isCancel
+                            ? styles.fancyCloseBtnText
+                            : styles.fancyConfirmBtnText,
+                        ]}
+                      >
+                        {btn.text}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                },
+              )}
+            </View>
+          </View>
+        </View>
+      </Modal>
 
       {/* Cycle Limit Reached / Export & Clean Modal */}
       <Modal
@@ -2117,7 +4002,7 @@ export default function Index() {
         onRequestClose={() => setCycleModalRoster(null)}
       >
         <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
+          <View style={styles.fancyModalCard}>
             <Text style={styles.modalTitle}>
               Cycle Complete (
               {cycleModalRoster
@@ -2155,9 +4040,7 @@ export default function Index() {
                     },
                   ]}
                   disabled={!getRosterCycleInfo(cycleModalRoster.id).isExported}
-                  onPress={() =>
-                    void handleCleanExportedCycle(cycleModalRoster)
-                  }
+                  onPress={() => handleCleanExportedCycle(cycleModalRoster)}
                 >
                   <Text style={styles.modalSecondaryText}>
                     2. Clean Sessions & Start Next Cycle
@@ -2184,12 +4067,11 @@ export default function Index() {
         onRequestClose={() => setShowRosterPrompt(false)}
       >
         <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
+          <View style={styles.fancyModalCard}>
             <Text style={styles.modalTitle}>Student Roster</Text>
             <Text style={styles.modalSubtitle}>
               Pick from previously uploaded lists or upload a new Excel file.
             </Text>
-
             <TouchableOpacity
               style={[sharedStyles.primaryBtn, { marginTop: 14 }]}
               onPress={() => {
@@ -2201,14 +4083,12 @@ export default function Index() {
                 List of Uploaded ({savedRosters.length})
               </Text>
             </TouchableOpacity>
-
             <TouchableOpacity
               style={styles.modalSecondaryBtn}
               onPress={() => void handleUploadNewRoster()}
             >
               <Text style={styles.modalSecondaryText}>Create New List</Text>
             </TouchableOpacity>
-
             <TouchableOpacity
               style={styles.modalCancelBtn}
               onPress={() => setShowRosterPrompt(false)}
@@ -2227,12 +4107,11 @@ export default function Index() {
         onRequestClose={() => setShowSavedRosterList(false)}
       >
         <View style={styles.modalBackdrop}>
-          <View style={[styles.modalCard, { maxHeight: "75%" }]}>
+          <View style={[styles.fancyModalCard, { maxHeight: "75%" }]}>
             <Text style={styles.modalTitle}>Uploaded Rosters</Text>
             <Text style={styles.modalSubtitle}>
               Custom cycle length up to {MAX_CYCLE_SESSIONS} sessions per cycle.
             </Text>
-
             <ScrollView style={{ marginTop: 12 }}>
               {savedRosters.length === 0 ? (
                 <Text style={sharedStyles.subtitle}>
@@ -2284,7 +4163,6 @@ export default function Index() {
                 })
               )}
             </ScrollView>
-
             <TouchableOpacity
               style={styles.modalSecondaryBtn}
               onPress={() => {
@@ -2294,7 +4172,6 @@ export default function Index() {
             >
               <Text style={styles.modalSecondaryText}>Create New List</Text>
             </TouchableOpacity>
-
             <TouchableOpacity
               style={styles.modalCancelBtn}
               onPress={() => setShowSavedRosterList(false)}
@@ -2313,7 +4190,7 @@ export default function Index() {
         onRequestClose={() => setShowAddClassModal(false)}
       >
         <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
+          <View style={styles.fancyModalCard}>
             <Text style={styles.modalTitle}>Add Class Section</Text>
             <Text style={styles.modalSubtitle}>
               Add another section such as G or H.
@@ -2341,7 +4218,7 @@ export default function Index() {
         </View>
       </Modal>
 
-      {/* Add Transfer Student Modal */}
+      {/* Add Transfer / Manual Student Modal */}
       <Modal
         visible={showTransferModal}
         transparent
@@ -2349,10 +4226,10 @@ export default function Index() {
         onRequestClose={() => setShowTransferModal(false)}
       >
         <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <Text style={styles.modalTitle}>Add Transfer Student</Text>
+          <View style={styles.fancyModalCard}>
+            <Text style={styles.modalTitle}>Add Transfer / Manual Student</Text>
             <Text style={styles.modalSubtitle}>
-              Add a new or transfer student to the roster.
+              Add a student to the list and optionally save to Uploaded Rosters.
             </Text>
             <TextInput
               style={[sharedStyles.input, { marginTop: 12 }]}
@@ -2367,6 +4244,19 @@ export default function Index() {
               onChangeText={setTransferName}
               placeholder="Full Name"
             />
+            <TouchableOpacity
+              style={styles.toggleSaveRow}
+              onPress={() => setSaveAddedToRoster((prev) => !prev)}
+            >
+              <Ionicons
+                name={saveAddedToRoster ? "checkbox" : "square-outline"}
+                size={20}
+                color={COLORS.textPrimary}
+              />
+              <Text style={styles.toggleSaveText}>
+                Save in List of Uploaded (Saved Rosters)
+              </Text>
+            </TouchableOpacity>
             <TouchableOpacity
               style={[sharedStyles.primaryBtn, { marginTop: 12 }]}
               onPress={() => void handleAddTransferStudent()}
@@ -2433,6 +4323,22 @@ const styles = StyleSheet.create({
     color: COLORS.textSecondary,
   },
   switchTextActive: {
+    color: COLORS.textPrimary,
+  },
+  hotspotChipBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    backgroundColor: COLORS.white,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 20,
+  },
+  hotspotChipText: {
+    fontSize: 12,
+    fontWeight: "700",
     color: COLORS.textPrimary,
   },
   termChip: {
@@ -2644,6 +4550,29 @@ const styles = StyleSheet.create({
     marginBottom: 4,
     textAlign: "center",
   },
+  draftStudentRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.white,
+    marginBottom: 6,
+  },
+  toggleSaveRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginTop: 12,
+  },
+  toggleSaveText: {
+    fontSize: 13,
+    fontWeight: "600",
+    color: COLORS.textPrimary,
+  },
   qrContainer: {
     alignItems: "center",
     paddingVertical: 28,
@@ -2742,16 +4671,98 @@ const styles = StyleSheet.create({
   },
   modalBackdrop: {
     flex: 1,
-    backgroundColor: "rgba(0,0,0,0.45)",
+    backgroundColor: "rgba(15, 23, 42, 0.55)",
     justifyContent: "center",
     padding: 20,
   },
-  modalCard: {
+  fancyModalCard: {
     backgroundColor: COLORS.white,
-    borderRadius: 14,
-    padding: 18,
+    borderRadius: 18,
+    padding: 20,
     borderWidth: 1,
     borderColor: COLORS.border,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.16,
+    shadowRadius: 16,
+    elevation: 12,
+  },
+  fancyBadgeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  fancyTagPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 99,
+  },
+  fancyTagText: {
+    fontSize: 11,
+    fontWeight: "800",
+    letterSpacing: 0.6,
+    color: COLORS.textPrimary,
+  },
+  lockedFieldBox: {
+    backgroundColor: COLORS.card,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  lockedFieldLabel: {
+    fontSize: 10.5,
+    fontWeight: "700",
+    letterSpacing: 0.5,
+    color: COLORS.textSecondary,
+  },
+  lockedFieldValue: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: COLORS.textPrimary,
+    marginTop: 2,
+  },
+  fancyActionRow: {
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 18,
+  },
+  fancyCloseBtn: {
+    flex: 1,
+    paddingVertical: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    backgroundColor: COLORS.card,
+    alignItems: "center",
+  },
+  fancyCloseBtnText: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: COLORS.textPrimary,
+  },
+  fancyConfirmBtn: {
+    flex: 1,
+    paddingVertical: 12,
+    borderRadius: 12,
+    backgroundColor: COLORS.charcoal,
+    alignItems: "center",
+  },
+  fancyDestructiveBtn: {
+    flex: 1,
+    paddingVertical: 12,
+    borderRadius: 12,
+    backgroundColor: COLORS.absentText,
+    alignItems: "center",
+  },
+  fancyConfirmBtnText: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: COLORS.white,
   },
   modalTitle: {
     fontSize: 17,
@@ -2809,27 +4820,3 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
 });
-
-// introbtn: {
-//     fontSize: 15,
-//     fontWeight: "700",
-//     color: COLORS.textPrimary,
-//     backgroundColor: COLORS.lightblue,
-//     paddingHorizontal: 10,
-//     paddingVertical: 6,
-//     borderRadius: 8,
-//     borderWidth: 1,
-//     borderColor: COLORS.borderBlue,
-//     opacity: 0.9,
-//     shadowColor: "#5a709a",
-//     shadowOffset: { width: 0, height: 1 },
-//     shadowOpacity: 0.2,
-//     shadowRadius: 1.41,
-//     elevation: 9,
-//   },
-
-{
-  /* <TouchableOpacity onPress={() => setShowOnboarding(true)}>
-                <Text style={styles.introbtn}>✦ Intro</Text>
-              </TouchableOpacity> */
-}
