@@ -20,7 +20,14 @@ import {
 import bridge from "react-native-http-bridge-refurbished";
 import QRCode from "react-native-qrcode-svg";
 import { SafeAreaView } from "react-native-safe-area-context";
+import ExcelExportModal from "../src/components/ExcelExportModal";
 import OnboardingScreens from "../src/components/OnboardingScreens";
+import { StudentTestStatusCard } from "../src/components/StudentTestModal";
+import TestsPanel, {
+  MAX_TEACHER_TESTS,
+  STORAGE_TESTS_KEY,
+  TeacherTest,
+} from "../src/components/TestsPanel";
 import { COLORS, sharedStyles } from "../src/theme/styles";
 import { SAVED_ROSTERS_KEY, SavedRoster } from "../src/types/roster";
 import {
@@ -46,6 +53,7 @@ import {
   normalizeName,
   normalizeRosterKey,
 } from "../src/utils/cycleExportUtils";
+import type { AvailableTestInfo } from "../src/utils/testTimer";
 
 type ScreenName =
   | "dashboard"
@@ -54,7 +62,8 @@ type ScreenName =
   | "student"
   | "list"
   | "sessions"
-  | "hotspot";
+  | "hotspot"
+  | "tests";
 type StatusFilter = "ALL" | AttendanceStatus;
 type PopupTone = "info" | "success" | "warning" | "danger";
 
@@ -143,6 +152,15 @@ interface HotspotRequestLog {
   outcome: string;
 }
 
+interface StudentActiveSession {
+  sessionId: string;
+  serverUrl?: string;
+  studentId: string;
+  studentName: string;
+  course: string;
+  ethiopianDate: string;
+}
+
 const STORAGE_SESSIONS_KEY = "@attendance_sessions_v1";
 const STORAGE_STUDENT_PROFILE_KEY = "@student_profile_v1";
 const STORAGE_STUDENT_LOG_KEY = "@student_checkin_log_v1";
@@ -222,16 +240,25 @@ function namesRoughlyMatch(a: string, b: string): boolean {
   const tb = normalizeName(b).split(/\s+/).filter(Boolean);
   if (!ta.length || !tb.length) return false;
   const [small, big] = ta.length <= tb.length ? [ta, tb] : [tb, ta];
-  // every word of the shorter name must appear in the longer one
   return small.every((t) => big.includes(t));
 }
-
 export default function Index() {
   const [screen, setScreen] = useState<ScreenName>("dashboard");
   const [sessions, setSessions] = useState<ExtendedSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [showOnboarding, setShowOnboarding] = useState<boolean>(false);
   const [onboardingChecked, setOnboardingChecked] = useState<boolean>(false);
+  const [showExcelModal, setShowExcelModal] = useState(false);
+  // Tests State (Max 10)
+  const [tests, setTests] = useState<TeacherTest[]>([]);
+  const [activeStudentSession, setActiveStudentSession] =
+    useState<StudentActiveSession | null>(null);
+  const [availableTest, setAvailableTest] = useState<AvailableTestInfo | null>(
+    null,
+  );
+  const [showTakeTestModal, setShowTakeTestModal] = useState<boolean>(false);
+  const [testAnswers, setTestAnswers] = useState<number[]>([]);
+  const [submittingTest, setSubmittingTest] = useState<boolean>(false);
 
   // Hotspot HTTP Server State
   const [hotspotIp, setHotspotIp] = useState<string>(DEFAULT_HOTSPOT_IP);
@@ -364,6 +391,14 @@ export default function Index() {
           }
         }
 
+        const testsRaw = await AsyncStorage.getItem(STORAGE_TESTS_KEY);
+        if (testsRaw) {
+          const parsedTests: TeacherTest[] = JSON.parse(testsRaw);
+          if (Array.isArray(parsedTests)) {
+            setTests(parsedTests);
+          }
+        }
+
         const savedProfile = await AsyncStorage.getItem(
           STORAGE_STUDENT_PROFILE_KEY,
         );
@@ -435,6 +470,7 @@ export default function Index() {
     cycleStates,
     savedRosters,
     studentLogs,
+    tests,
   });
   latestStateRef.current = {
     sessions,
@@ -442,6 +478,7 @@ export default function Index() {
     cycleStates,
     savedRosters,
     studentLogs,
+    tests,
   };
 
   // Serialize concurrent check-in writes to prevent race conditions
@@ -460,6 +497,15 @@ export default function Index() {
       setSessions(updated);
       latestStateRef.current.sessions = updated;
       await AsyncStorage.setItem(STORAGE_SESSIONS_KEY, JSON.stringify(updated));
+    },
+    [],
+  );
+
+  const persistTests = useCallback(
+    async (updated: TeacherTest[]): Promise<void> => {
+      setTests(updated);
+      latestStateRef.current.tests = updated;
+      await AsyncStorage.setItem(STORAGE_TESTS_KEY, JSON.stringify(updated));
     },
     [],
   );
@@ -571,7 +617,7 @@ export default function Index() {
           const idRow = targetSession.students.findIndex(
             (st) => normalizeId(st.id) === normalizedId,
           );
-          if (idRow === -1) return notOnList; // ID not in roster
+          if (idRow === -1) return notOnList;
           if (
             !normalizedName ||
             !namesRoughlyMatch(
@@ -579,11 +625,10 @@ export default function Index() {
               targetSession.students[idRow].name,
             )
           ) {
-            return mismatch; // ID is real but name is wrong or missing
+            return mismatch;
           }
           matchIndex = idRow;
         } else {
-          // No ID typed: never accept
           const nameExists =
             normalizedName &&
             targetSession.students.some((st) =>
@@ -600,11 +645,14 @@ export default function Index() {
         const matchedStudent = targetSession.students[matchIndex];
         if (matchedStudent.status === "Attended") {
           return {
-            ok: false,
-            code: 409,
+            ok: true,
+            code: 200,
             title: "Already Checked In",
-            message: `You're already checked in for this session, ${matchedStudent.name}. No need to scan again.`,
+            message: `You're already checked in for this session, ${matchedStudent.name}. You can open any active test below.`,
             tone: "info" as PopupTone,
+            matchedName: matchedStudent.name,
+            matchedId: matchedStudent.id,
+            session: targetSession,
           };
         }
 
@@ -630,7 +678,7 @@ export default function Index() {
           ok: true,
           code: 200,
           title: "Attended Confirmed",
-          message: `${matchedStudent.name} (${matchedStudent.id}) marked Attended via QR. You can disconnect Wi-Fi now so the next student can join.`,
+          message: `${matchedStudent.name} (${matchedStudent.id}) marked Attended via QR. If your teacher opened a test, Start Test is now available.`,
           tone: "success" as PopupTone,
           matchedName: matchedStudent.name,
           matchedId: matchedStudent.id,
@@ -690,6 +738,7 @@ export default function Index() {
           const {
             sessions: currentSessions,
             activeSessionId: currentActiveId,
+            tests: currentTests,
           } = latestStateRef.current;
           const target = requestedSessionId
             ? (currentSessions.find((s) => s.id === requestedSessionId) ?? null)
@@ -711,6 +760,61 @@ export default function Index() {
               ok: true,
               sessionId: target?.id ?? null,
               students: target?.students ?? [],
+            });
+            return;
+          }
+
+          if (method === "GET" && path === "/test/available") {
+            const studentId = normalizeId(
+              extractQueryParam(rawUrl, "studentId"),
+            );
+            const ses = currentSessions.find(
+              (s) => s.id === requestedSessionId,
+            );
+            const checkedIn = Boolean(
+              ses?.students.some(
+                (st) =>
+                  normalizeId(st.id) === studentId && st.status === "Attended",
+              ),
+            );
+            const openTest =
+              currentTests.find(
+                (t) =>
+                  t.isOpen &&
+                  (!t.sessionId || t.sessionId === requestedSessionId),
+              ) ?? null;
+            const existing = openTest?.submissions.find(
+              (sub) => normalizeId(sub.studentId) === studentId,
+            );
+
+            sendJson(200, {
+              ok: true,
+              checkedIn,
+              test: openTest
+                ? {
+                    id: openTest.id,
+                    title: openTest.title,
+                    questionsCount: openTest.questionsCount,
+                    resultsVisible: openTest.resultsVisible,
+                    submitted: Boolean(existing),
+                    score: openTest.resultsVisible
+                      ? (existing?.score ?? null)
+                      : null,
+                    totalQuestions: openTest.resultsVisible
+                      ? (existing?.totalQuestions ?? openTest.questionsCount)
+                      : null,
+                  }
+                : null,
+            });
+            return;
+          }
+
+          if (method === "GET" && path === "/test/results") {
+            const testId = extractQueryParam(rawUrl, "testId");
+            const foundTest = currentTests.find((t) => t.id === testId) ?? null;
+            sendJson(200, {
+              ok: Boolean(foundTest),
+              test: foundTest,
             });
             return;
           }
@@ -773,6 +877,142 @@ export default function Index() {
             return;
           }
 
+          if (method === "POST" && path === "/test/submit") {
+            try {
+              const incoming = req.postData ?? req.postBody;
+              const rawBody =
+                typeof incoming === "string"
+                  ? incoming
+                  : incoming && typeof incoming === "object"
+                    ? JSON.stringify(incoming)
+                    : "";
+              const body = rawBody.trim() ? JSON.parse(rawBody) : {};
+              const testId = String(body.testId ?? "").trim();
+              const sid = String(body.sessionId ?? "").trim();
+              const rawId = String(body.studentId ?? "").trim();
+              const sId = normalizeId(rawId);
+              const sName = String(body.studentName ?? "").trim();
+              const answers: number[] = Array.isArray(body.answers)
+                ? body.answers
+                : [];
+
+              const ses = currentSessions.find((s) => s.id === sid);
+              const isCheckedIn = Boolean(
+                ses?.students.some(
+                  (st) =>
+                    normalizeId(st.id) === sId && st.status === "Attended",
+                ),
+              );
+              if (!isCheckedIn) {
+                sendJson(403, {
+                  ok: false,
+                  title: "Check-In Required",
+                  message:
+                    "Check in to the attendance session first to start the test.",
+                });
+                return;
+              }
+
+              const idx = currentTests.findIndex((t) => t.id === testId);
+              if (idx === -1 || !currentTests[idx].isOpen) {
+                sendJson(403, {
+                  ok: false,
+                  title: "Test Closed",
+                  message: "This test is closed or no longer available.",
+                });
+                return;
+              }
+
+              const targetTest = currentTests[idx];
+              const existing = targetTest.submissions.find(
+                (sub) => normalizeId(sub.studentId) === sId,
+              );
+              if (existing) {
+                sendJson(200, {
+                  ok: true,
+                  resultsVisible: targetTest.resultsVisible,
+                  score: targetTest.resultsVisible ? existing.score : null,
+                  totalQuestions: targetTest.resultsVisible
+                    ? existing.totalQuestions
+                    : null,
+                  message: targetTest.resultsVisible
+                    ? `Submitted. Score: ${existing.score}/${existing.totalQuestions}`
+                    : "Submitted. Waiting for teacher to enable results.",
+                });
+                return;
+              }
+
+              const authored = targetTest.questions ?? [];
+              const totalQuestions =
+                authored.length > 0
+                  ? authored.length
+                  : Math.max(1, targetTest.questionsCount);
+              const score =
+                authored.length > 0
+                  ? authored.reduce(
+                      (acc, q, i) =>
+                        acc + (answers[i] === q.correctIndex ? 1 : 0),
+                      0,
+                    )
+                  : Math.min(
+                      totalQuestions,
+                      answers.filter((a) => a === 1).length,
+                    );
+
+              const submittedAt = new Date().toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+              });
+
+              const nextTests = currentTests.map((t, i) =>
+                i === idx
+                  ? {
+                      ...t,
+                      submissions: [
+                        ...t.submissions,
+                        {
+                          studentId: rawId,
+                          studentName: sName || rawId,
+                          submittedAt,
+                          score,
+                          totalQuestions,
+                          answers,
+                        },
+                      ],
+                    }
+                  : t,
+              );
+              await persistTests(nextTests);
+
+              recordHotspotLog({
+                studentName: sName || rawId,
+                studentId: rawId || "-",
+                outcome: `Test submitted: ${targetTest.title}`,
+              });
+
+              sendJson(200, {
+                ok: true,
+                resultsVisible: targetTest.resultsVisible,
+                score: targetTest.resultsVisible ? score : null,
+                totalQuestions: targetTest.resultsVisible
+                  ? totalQuestions
+                  : null,
+                message: targetTest.resultsVisible
+                  ? `Test submitted! Your score: ${score}/${totalQuestions}.`
+                  : "Test submitted! Your teacher has not enabled result viewing yet.",
+              });
+            } catch (err) {
+              const reason =
+                err instanceof Error ? err.message : "Invalid payload";
+              sendJson(400, {
+                ok: false,
+                title: "Submission Failed",
+                message: reason,
+              });
+            }
+            return;
+          }
+
           sendJson(404, { ok: false, message: "Not Found" });
         },
       );
@@ -791,6 +1031,7 @@ export default function Index() {
     applyCheckInToSession,
     hotspotIp,
     openFancyPopup,
+    persistTests,
     recordHotspotLog,
     resolveDefaultHotspotIp,
   ]);
@@ -817,6 +1058,195 @@ export default function Index() {
       message: `QR codes will use http://${cleaned}:${HOTSPOT_SERVER_PORT} when server is active.`,
       tone: "success",
     });
+  };
+
+  // Teacher Test Actions
+  const handleCreateTest = useCallback(
+    async (params: {
+      title: string;
+      course: string;
+      classSection: string;
+      questionsCount: number;
+      sessionId?: string;
+    }) => {
+      const current = latestStateRef.current.tests;
+      if (current.length >= MAX_TEACHER_TESTS) {
+        openFancyPopup({
+          title: "Test Limit Reached",
+          message: `You can create at most ${MAX_TEACHER_TESTS} tests.`,
+          tone: "warning",
+        });
+        return;
+      }
+
+      const dateLabel = formatEthiopianDate({
+        month: ethMonth,
+        day: ethDay,
+        year: ethYear,
+      });
+
+      const newTest: TeacherTest = {
+        id: `TST-${Date.now()}`,
+        sessionId: params.sessionId,
+        title: params.title,
+        course: params.course,
+        classSection: params.classSection,
+        ethiopianDate: dateLabel,
+        isOpen: true,
+        resultsVisible: false,
+        questionsCount: params.questionsCount,
+        submissions: [],
+      };
+
+      await persistTests([newTest, ...current]);
+      if (!serverRunning) {
+        await startHotspotHttpServer();
+      }
+      openFancyPopup({
+        title: "Test Created",
+        message: `"${newTest.title}" is live for checked-in students on the same Wi-Fi/hotspot.`,
+        tone: "success",
+      });
+    },
+    [
+      ethDay,
+      ethMonth,
+      ethYear,
+      openFancyPopup,
+      persistTests,
+      serverRunning,
+      startHotspotHttpServer,
+    ],
+  );
+
+  const handleToggleTestOpen = useCallback(
+    async (testId: string) => {
+      const next = latestStateRef.current.tests.map((t) =>
+        t.id === testId ? { ...t, isOpen: !t.isOpen } : t,
+      );
+      await persistTests(next);
+    },
+    [persistTests],
+  );
+
+  const handleToggleTestResultsVisible = useCallback(
+    async (testId: string) => {
+      const next = latestStateRef.current.tests.map((t) =>
+        t.id === testId ? { ...t, resultsVisible: !t.resultsVisible } : t,
+      );
+      await persistTests(next);
+    },
+    [persistTests],
+  );
+
+  const handleDeleteTest = useCallback(
+    async (testId: string) => {
+      const next = latestStateRef.current.tests.filter((t) => t.id !== testId);
+      await persistTests(next);
+    },
+    [persistTests],
+  );
+
+  const cleanHostIp = hotspotIp.trim() || DEFAULT_HOTSPOT_IP;
+  const hotspotServerUrl = serverRunning
+    ? `http://${cleanHostIp}:${HOTSPOT_SERVER_PORT}`
+    : undefined;
+
+  const handleRefreshTestsProgress = useCallback(async () => {
+    const raw = await AsyncStorage.getItem(STORAGE_TESTS_KEY);
+    if (raw) {
+      const parsed: TeacherTest[] = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        await persistTests(parsed);
+      }
+    }
+    if (hotspotServerUrl && latestStateRef.current.tests.length > 0) {
+      const refreshed = await Promise.all(
+        latestStateRef.current.tests.map(async (t) => {
+          try {
+            const res = await fetch(
+              `${hotspotServerUrl}/test/results?testId=${encodeURIComponent(t.id)}`,
+            );
+            const data = await res.json().catch(() => null);
+            return res.ok && data?.test ? (data.test as TeacherTest) : t;
+          } catch {
+            return t;
+          }
+        }),
+      );
+      await persistTests(refreshed);
+    }
+  }, [hotspotServerUrl, persistTests]);
+
+  const fetchAvailableTestForStudent = useCallback(
+    async (ctx: StudentActiveSession) => {
+      if (!ctx.serverUrl) return;
+      try {
+        const baseUrl = ctx.serverUrl.replace(/\/+$/, "");
+        const res = await fetch(
+          `${baseUrl}/test/available?sessionId=${encodeURIComponent(ctx.sessionId)}&studentId=${encodeURIComponent(ctx.studentId)}`,
+        );
+        const data = await res.json().catch(() => null);
+        if (res.ok && data?.checkedIn && data.test) {
+          setAvailableTest(data.test as AvailableTestInfo);
+          setTestAnswers(Array(data.test.questionsCount || 5).fill(0));
+        } else {
+          setAvailableTest(null);
+        }
+      } catch {
+        setAvailableTest(null);
+      }
+    },
+    [],
+  );
+
+  const handleSubmitStudentTest = async () => {
+    if (!activeStudentSession?.serverUrl || !availableTest || submittingTest) {
+      return;
+    }
+    setSubmittingTest(true);
+    try {
+      const baseUrl = activeStudentSession.serverUrl.replace(/\/+$/, "");
+      const res = await fetch(`${baseUrl}/test/submit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          testId: availableTest.id,
+          sessionId: activeStudentSession.sessionId,
+          studentId: activeStudentSession.studentId,
+          studentName: activeStudentSession.studentName,
+          answers: testAnswers,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      setShowTakeTestModal(false);
+      if (res.ok && data.ok) {
+        setAvailableTest({
+          ...availableTest,
+          submitted: true,
+          resultsVisible: Boolean(data.resultsVisible),
+          score: data.resultsVisible ? (data.score ?? null) : null,
+          totalQuestions: data.resultsVisible
+            ? (data.totalQuestions ?? availableTest.questionsCount)
+            : null,
+        });
+        openFancyPopup({
+          title: "Test Submitted",
+          message:
+            data.message ||
+            "Your test was submitted. Check back after your teacher enables results.",
+          tone: "success",
+        });
+      } else {
+        openFancyPopup({
+          title: data.title || "Could Not Submit",
+          message: data.message || "Check your Wi-Fi connection and try again.",
+          tone: "warning",
+        });
+      }
+    } finally {
+      setSubmittingTest(false);
+    }
   };
 
   // Ordered oldest-to-newest so Prev Session = older and Next Session = newer
@@ -1973,7 +2403,6 @@ export default function Index() {
     if (serverBaseUrl) {
       const baseUrl = serverBaseUrl.replace(/\/+$/, "");
 
-      // 1. Pre-check GET /status so students clearly see when a session is closed
       const statusController = new AbortController();
       const statusTimeout = setTimeout(() => statusController.abort(), 5000);
       try {
@@ -2002,7 +2431,6 @@ export default function Index() {
         clearTimeout(statusTimeout);
       }
 
-      // 2. Submit POST /checkin
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 8000);
       try {
@@ -2024,6 +2452,9 @@ export default function Index() {
             hour: "2-digit",
             minute: "2-digit",
           });
+          const resolvedName =
+            data.matchedName || studentName.trim() || "Student";
+          const resolvedId = data.matchedId || studentId.trim() || "-";
           const fallbackSession: ExtendedSession =
             latestStateRef.current.sessions.find(
               (s) => s.id === sessionIdFromQr,
@@ -2035,17 +2466,27 @@ export default function Index() {
               isOpen: true,
               students: [],
             };
+          const ctx: StudentActiveSession = {
+            sessionId: sessionIdFromQr,
+            serverUrl: baseUrl,
+            studentId: resolvedId,
+            studentName: resolvedName,
+            course: fallbackSession.course,
+            ethiopianDate: fallbackSession.ethiopianDate,
+          };
+          setActiveStudentSession(ctx);
           await appendStudentCheckInLog({
             session: fallbackSession,
             checkedInAt: nowTime,
-            resolvedName: data.matchedName || studentName.trim() || "Student",
-            resolvedId: data.matchedId || studentId.trim() || "-",
+            resolvedName,
+            resolvedId,
             qrTeacherName: qrTeacherName ?? scannedTeacherName,
           });
+          await fetchAvailableTestForStudent(ctx);
           const title = data.title || "Attended Confirmed";
           const message =
             data.message ||
-            "Marked Attended! You can disconnect Wi-Fi now so the next student can join.";
+            "Marked Attended! If your teacher opened a test, Start Test is now available below.";
           const tone = (data.tone as PopupTone) || "success";
           recordScanStatus(title, message, tone, sessionIdFromQr);
           openFancyPopup({ title, message, tone });
@@ -2060,7 +2501,7 @@ export default function Index() {
           data.message ||
           (res.status === 403
             ? "The teacher has closed this QR session."
-            : "Could not mark attendance. Check hotspot Wi-Fi connection and session status.");
+            : "Could not mark attendance. Check Wi-Fi/hotspot connection and session status.");
         const tone = (data.tone as PopupTone) || "warning";
         recordScanStatus(title, message, tone, sessionIdFromQr);
         openFancyPopup({ title, message, tone });
@@ -2068,7 +2509,7 @@ export default function Index() {
       } catch (err) {
         clearTimeout(timeout);
         const errDetail = err instanceof Error ? err.message : String(err);
-        const message = `Could not reach ${baseUrl}/checkin (${errDetail}). Make sure you are connected to the teacher's hotspot Wi-Fi.`;
+        const message = `Could not reach ${baseUrl}/checkin (${errDetail}). Make sure you are connected to the teacher's Wi-Fi/hotspot.`;
         recordScanStatus(
           "Hotspot Unreachable",
           message,
@@ -2261,8 +2702,11 @@ export default function Index() {
     await persistSessions(updatedSessions);
   };
 
-  const handleExportActiveSession = async () => {
-    if (!activeSession) return;
+  const handleExportActiveSession = async (
+    mode: "share" | "download" = "share",
+  ): Promise<boolean> => {
+    if (!activeSession) return false;
+
     const matchingRoster = activeSession.rosterId
       ? savedRosters.find((r) => r.id === activeSession.rosterId)
       : undefined;
@@ -2271,21 +2715,19 @@ export default function Index() {
       : [activeSession];
 
     try {
-      await exportSessionsToStyledExcel({
+      const exported = await exportSessionsToStyledExcel({
         sessions: batch as CycleSessionData[],
         rosterStudents: matchingRoster?.students,
         course: activeSession.course,
         classSection: activeSession.classSection,
         staffProfile,
+        mode,
       });
+      return Boolean(exported);
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : "Could not export Excel file.";
-      openFancyPopup({
-        title: "Export Failed",
-        message: msg,
-        tone: "danger",
-      });
+      throw err instanceof Error
+        ? err
+        : new Error("Could not export Excel file.");
     }
   };
 
@@ -2384,11 +2826,6 @@ export default function Index() {
       </SafeAreaView>
     );
   }
-
-  const cleanHostIp = hotspotIp.trim() || DEFAULT_HOTSPOT_IP;
-  const hotspotServerUrl = serverRunning
-    ? `http://${cleanHostIp}:${HOTSPOT_SERVER_PORT}`
-    : undefined;
 
   const qrPayload: QrSessionPayload | null = activeSession
     ? {
@@ -2502,7 +2939,7 @@ export default function Index() {
             <View style={sharedStyles.headerRow}>
               <Text style={sharedStyles.headerTitle}>Teacher Dashboard</Text>
               <View
-                style={{ flexDirection: "row", gap: 8, alignItems: "center" }}
+                style={{ flexDirection: "row", gap: 6, alignItems: "center" }}
               >
                 <TouchableOpacity
                   style={styles.hotspotChipBtn}
@@ -2525,6 +2962,21 @@ export default function Index() {
               </View>
             </View>
 
+            <View style={styles.testBtn}>
+              <TouchableOpacity
+                style={styles.hotspotChipBtn}
+                onPress={() => setScreen("tests")}
+              >
+                <Ionicons
+                  name="document-text-outline"
+                  size={14}
+                  color={COLORS.textPrimary}
+                />
+                <Text style={styles.hotspotChipText}>
+                  Tests ({tests.length}/{MAX_TEACHER_TESTS})
+                </Text>
+              </TouchableOpacity>
+            </View>
             <View style={sharedStyles.card}>
               <Text style={sharedStyles.subtitle}>Course overview summary</Text>
               <Text style={[sharedStyles.pageTitle, { marginTop: 4 }]}>
@@ -2825,6 +3277,42 @@ export default function Index() {
         </View>
       )}
 
+      {screen === "tests" && (
+        <TestsPanel
+          tests={tests}
+          activeSessionId={activeSessionId}
+          defaultCourse={activeSession?.course || course}
+          defaultClassSection={String(
+            activeSession?.classSection || classSection,
+          )}
+          ethiopianDate={formatEthiopianDate({
+            month: ethMonth,
+            day: ethDay,
+            year: ethYear,
+          })}
+          serverRunning={serverRunning}
+          hotspotServerUrl={hotspotServerUrl}
+          onBack={() => setScreen("dashboard")}
+          onRefresh={handleRefreshTestsProgress}
+          onCreateTest={handleCreateTest}
+          onToggleOpen={handleToggleTestOpen}
+          onToggleResultsVisible={handleToggleTestResultsVisible}
+          onSaveTestQuestions={async (testId, questions) => {
+            const next = latestStateRef.current.tests.map((test) =>
+              test.id === testId
+                ? {
+                    ...test,
+                    questions,
+                    questionsCount: questions.length,
+                  }
+                : test,
+            );
+            await persistTests(next);
+          }}
+          onDeleteTest={handleDeleteTest}
+        />
+      )}
+
       {screen === "hotspot" && (
         <ScrollView
           style={sharedStyles.container}
@@ -2868,17 +3356,16 @@ export default function Index() {
             </View>
 
             <Text style={sharedStyles.subtitle}>
-              Endpoint: http://{cleanHostIp}:{HOTSPOT_SERVER_PORT} (Defaults to{" "}
-              {DEFAULT_HOTSPOT_IP} when hotspot/server starts; no internet
-              required)
+              Endpoint: http://{cleanHostIp}:{HOTSPOT_SERVER_PORT} (Works on
+              same Wi-Fi or hotspot; no internet required)
             </Text>
 
             <Text style={[sharedStyles.cardLabel, { marginTop: 14 }]}>
-              Teacher Hotspot IP Address (Optional Override)
+              Teacher Wi-Fi / Hotspot IP Address
             </Text>
             <Text style={[sharedStyles.subtitle, { marginBottom: 6 }]}>
-              Automatically defaults to {DEFAULT_HOTSPOT_IP} when started if
-              left blank, or pick/enter another address below.
+              Enter any IPv4 address on your current Wi-Fi/hotspot, or pick a
+              common preset below.
             </Text>
             <TextInput
               style={sharedStyles.input}
@@ -2937,8 +3424,8 @@ export default function Index() {
               Recent Student Check-In Activity ({hotspotLogs.length})
             </Text>
             <Text style={[sharedStyles.subtitle, { marginBottom: 10 }]}>
-              Shows incoming student check-ins received over hotspot HTTP. Have
-              students disconnect after confirmation so the next group can join.
+              Shows incoming student check-ins and test submissions received
+              over Wi-Fi/hotspot HTTP.
             </Text>
             {hotspotLogs.length === 0 ? (
               <Text style={sharedStyles.subtitle}>
@@ -3339,7 +3826,7 @@ export default function Index() {
                   backgroundColor={COLORS.white}
                 />
                 <Text style={[sharedStyles.subtitle, { marginTop: 14 }]}>
-                  Connect to teacher hotspot Wi-Fi &amp; scan to check in
+                  Connect to teacher Wi-Fi/hotspot &amp; scan to check in
                 </Text>
                 <Text
                   style={[
@@ -3413,7 +3900,7 @@ export default function Index() {
           <View style={{ marginTop: 10, marginBottom: 16 }}>
             <Text style={sharedStyles.pageTitle}>Student Check-In</Text>
             <Text style={sharedStyles.subtitle}>
-              Enter your name and ID, save, connect to teacher hotspot Wi-Fi,
+              Enter your name and ID, save, connect to teacher Wi-Fi/hotspot,
               then scan QR
             </Text>
           </View>
@@ -3457,6 +3944,29 @@ export default function Index() {
                 {lastScanStatus.message}
               </Text>
             </View>
+          )}
+
+          {activeStudentSession && (
+            <StudentTestStatusCard
+              course={activeStudentSession.course}
+              availableTest={availableTest}
+              onRefresh={() =>
+                void fetchAvailableTestForStudent(activeStudentSession)
+              }
+              onOpenTest={() => setShowTakeTestModal(true)}
+              onExpired={() => {
+                setShowTakeTestModal(false);
+                setAvailableTest((prev) =>
+                  prev ? { ...prev, isOpen: false, endsAt: null } : null,
+                );
+                openFancyPopup({
+                  title: "Time Ended",
+                  message:
+                    "The test timer finished and the test is now closed.",
+                  tone: "warning",
+                });
+              }}
+            />
           )}
 
           <View style={sharedStyles.card}>
@@ -3707,7 +4217,7 @@ export default function Index() {
 
           <TouchableOpacity
             style={[sharedStyles.primaryBtn, { marginBottom: 12 }]}
-            onPress={() => void handleExportActiveSession()}
+            onPress={() => setShowExcelModal(true)}
           >
             <Text style={sharedStyles.primaryBtnText}>
               Share / Export Excel (.xlsx)
@@ -3794,6 +4304,69 @@ export default function Index() {
           />
         </View>
       )}
+
+      {/* Student Take Test Modal */}
+      <Modal
+        visible={showTakeTestModal && availableTest !== null}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowTakeTestModal(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.fancyModalCard}>
+            <Text style={styles.modalTitle}>{availableTest?.title}</Text>
+            <Text style={styles.modalSubtitle}>
+              Toggle answers for each question, then submit.
+            </Text>
+            <ScrollView style={{ maxHeight: 280, marginTop: 12 }}>
+              {testAnswers.map((ans, i) => (
+                <View key={i} style={styles.questionRow}>
+                  <Text style={styles.studentNameText}>Question {i + 1}</Text>
+                  <TouchableOpacity
+                    style={[
+                      styles.sectionPill,
+                      ans === 1 && styles.sectionPillSelected,
+                    ]}
+                    onPress={() =>
+                      setTestAnswers((prev) =>
+                        prev.map((v, idx) =>
+                          idx === i ? (v === 1 ? 0 : 1) : v,
+                        ),
+                      )
+                    }
+                  >
+                    <Text
+                      style={[
+                        styles.sectionPillText,
+                        ans === 1 && styles.sectionPillTextSelected,
+                      ]}
+                    >
+                      {ans === 1 ? "Selected" : "Tap to Answer"}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              ))}
+            </ScrollView>
+            <View style={styles.fancyActionRow}>
+              <TouchableOpacity
+                style={styles.fancyCloseBtn}
+                onPress={() => setShowTakeTestModal(false)}
+              >
+                <Text style={styles.fancyCloseBtnText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.fancyConfirmBtn}
+                disabled={submittingTest}
+                onPress={() => void handleSubmitStudentTest()}
+              >
+                <Text style={styles.fancyConfirmBtnText}>
+                  {submittingTest ? "Submitting..." : "Submit Test"}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
 
       {/* Fancy New Session Date Pop-Up */}
       <Modal
@@ -4295,6 +4868,12 @@ export default function Index() {
           </View>
         </SafeAreaView>
       </Modal>
+      <ExcelExportModal
+        visible={showExcelModal}
+        onClose={() => setShowExcelModal(false)}
+        onShare={() => handleExportActiveSession("share")}
+        onDownload={() => handleExportActiveSession("download")}
+      />
     </SafeAreaView>
   );
 }
@@ -4659,6 +5238,14 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "700",
   },
+  questionRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.border,
+  },
   scannerOverlay: {
     padding: 20,
     backgroundColor: "rgba(0,0,0,0.8)",
@@ -4818,5 +5405,12 @@ const styles = StyleSheet.create({
   sessionDeleteBtn: {
     padding: 8,
     borderRadius: 8,
+  },
+  testBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 10,
+    marginTop: 3,
   },
 });
