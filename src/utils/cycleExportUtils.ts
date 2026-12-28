@@ -50,41 +50,38 @@ export const REPORT_SHEET_NAMES = {
 
 const DOWNLOAD_DIR_URI_KEY = "@attendance_export_dir_uri_v1";
 
-// Palette (muted navy/slate executive theme matching Executive_Attendance_Report-v2)
+// Palette matched to Executive_Attendance_Report-v2_5.xlsx screenshots
 const COLORS = {
-  navy: "1B2A4A",
-  navyLight: "2C3E66",
-  slate: "4A5D7A",
-  bannerSub: "E8EDF5",
-  cardBg: "F4F6FA",
-  zebra: "F8FAFC",
+  darkSlate: "1F2A37",
+  greenPrimary: "008E18",
+  greenBright: "00B011",
+  greenDark: "2E7D32",
+  greenSub: "F7FAF4",
+  redAlert: "C62828",
+  redDark: "C00000",
+  amber: "FFC000",
+  amberCard: "F4B400",
+  cardBg: "F9FAFB",
+  zebra: "F3F4F6",
   white: "FFFFFF",
   border: "CBD5E1",
-  borderDark: "94A3B8",
-  text: "1E293B",
-  muted: "64748B",
+  borderDark: "1F2A37",
+  text: "1F2A37",
+  muted: "4B5563",
   okBg: "DCFCE7",
-  okText: "166534",
+  okText: "008E18",
   warnBg: "FEF3C7",
   warnText: "92400E",
   riskBg: "FEE2E2",
-  riskText: "991B1B",
-  // Class sheet status fills
+  riskText: "C62828",
   attended: "CCFECC",
-  excused: "FFCB00",
+  excused: "FFC000",
   absent: "D66565",
 };
 
 const THIN_BORDER = {
   top: { style: "thin", color: { rgb: COLORS.border } },
   bottom: { style: "thin", color: { rgb: COLORS.border } },
-  left: { style: "thin", color: { rgb: COLORS.border } },
-  right: { style: "thin", color: { rgb: COLORS.border } },
-};
-
-const CARD_BORDER = {
-  top: { style: "medium", color: { rgb: COLORS.navyLight } },
-  bottom: { style: "thin", color: { rgb: COLORS.borderDark } },
   left: { style: "thin", color: { rgb: COLORS.border } },
   right: { style: "thin", color: { rgb: COLORS.border } },
 };
@@ -150,17 +147,6 @@ export function normalizeClassTab(classSection: string): string {
       .toUpperCase()
       .replace(/[^A-Z0-9_-]/g, "") || "A";
   return `Class ${cleaned}`.slice(0, 31);
-}
-
-function getSessionTimestampLabel(session: CycleSessionData): string {
-  const firstAttendedTime = session.students.find(
-    (s) => s.status === "Attended" && s.checkedInAt,
-  )?.checkedInAt;
-  const timePart = sanitizePart(
-    firstAttendedTime || session.createdAtTime || "NoTime",
-    "NoTime",
-  );
-  return `${sanitizePart(session.ethiopianDate, "Date")} ${timePart}`;
 }
 
 export function buildExportFileName(
@@ -234,9 +220,7 @@ async function getAndroidDownloadDirectoryUri(): Promise<string | null> {
 
   const initialUri = saf.getUriForDirectoryInRoot("Download");
   const perm = await saf.requestDirectoryPermissionsAsync(initialUri);
-  if (!perm.granted || !perm.directoryUri) {
-    return null;
-  }
+  if (!perm.granted || !perm.directoryUri) return null;
 
   await AsyncStorage.setItem(DOWNLOAD_DIR_URI_KEY, perm.directoryUri);
   return perm.directoryUri;
@@ -287,7 +271,7 @@ export async function deliverExcelFile(params: {
 }
 
 // ---------------------------------------------------------------------------
-// Cell styling helpers (xlsx-js-style)
+// Cell & merge helpers (avoids sheet4.xml repair issues)
 // ---------------------------------------------------------------------------
 
 function colLetter(c: number): string {
@@ -305,7 +289,7 @@ function setCell(
 ) {
   const ref = XLSX.utils.encode_cell({ r, c });
   const cell: Record<string, any> = formula
-    ? { t: "n", f: formula }
+    ? { f: formula }
     : {
         t:
           typeof value === "number"
@@ -337,6 +321,34 @@ function styleRange(
   }
 }
 
+function addSafeMerge(
+  ws: XLSX.WorkSheet,
+  merges: XLSX.Range[],
+  r1: number,
+  c1: number,
+  r2: number,
+  c2: number,
+  fillRgb?: string,
+  border: Record<string, any> = THIN_BORDER,
+) {
+  if (r2 < r1 || c2 < c1) return;
+  if (r1 === r2 && c1 === c2) return;
+
+  // Prevent overlapping merges
+  const overlaps = merges.some(
+    (m) => !(r2 < m.s.r || m.e.r < r1 || c2 < m.s.c || m.e.c < c1),
+  );
+  if (overlaps) return;
+
+  merges.push({ s: { r: r1, c: c1 }, e: { r: r2, c: c2 } });
+  if (fillRgb) {
+    styleRange(ws, r1, c1, r2, c2, {
+      fill: { patternType: "solid", fgColor: { rgb: fillRgb } },
+      border,
+    });
+  }
+}
+
 function setSheetBounds(
   ws: XLSX.WorkSheet,
   maxRow: number,
@@ -362,7 +374,7 @@ function shortEthDate(raw: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// 4-Tab Executive Workbook Builder (matches Executive_Attendance_Report-v2)
+// 4-Tab Executive Workbook Builder
 // ---------------------------------------------------------------------------
 
 export function appendAllAttendanceSheets(params: {
@@ -371,10 +383,18 @@ export function appendAllAttendanceSheets(params: {
   rosterStudents?: { id: string; name: string }[];
   course: string;
   classSection: string;
+  room?: string;
   staffProfile: StaffProfile;
 }): void {
-  const { wb, sessions, rosterStudents, course, classSection, staffProfile } =
-    params;
+  const {
+    wb,
+    sessions,
+    rosterStudents,
+    course,
+    classSection,
+    room,
+    staffProfile,
+  } = params;
 
   const orderedSessions = [...sessions].slice(0, MAX_CYCLE_SESSIONS);
   const classTab = normalizeClassTab(classSection);
@@ -384,7 +404,6 @@ export function appendAllAttendanceSheets(params: {
   const instructor = staffProfile.teacherName?.trim() || "Instructor";
   const deptHead = staffProfile.departmentHeadName?.trim() || "Department Head";
 
-  // Build unified student roster
   const studentMap = new Map<string, { id: string; name: string }>();
   for (const st of rosterStudents ?? []) {
     const key = normalizeId(st.id) || normalizeName(st.name);
@@ -401,10 +420,10 @@ export function appendAllAttendanceSheets(params: {
     }
   }
   const roster = Array.from(studentMap.values());
-  const nStudents = roster.length;
+  const nStudents = Math.max(1, roster.length);
+  const hasStudents = roster.length > 0;
   const nSessions = orderedSessions.length;
 
-  // Precompute session stats for highlights/timeline text
   const sessionStats = orderedSessions.map((ses) => {
     let att = 0;
     let abs = 0;
@@ -425,30 +444,24 @@ export function appendAllAttendanceSheets(params: {
   });
 
   // -------------------------------------------------------------------------
-  // TAB 1: Class [A/B/C/D...] (Data Matrix)
+  // TAB 1: Class [A/B/C/D...]
   // -------------------------------------------------------------------------
   const wsClass: XLSX.WorkSheet = {};
   const lastDateCol = Math.max(5 + nSessions * 2 - 1, 6);
-  const classMerges: XLSX.Range[] = [
-    { s: { r: 0, c: 5 }, e: { r: 0, c: lastDateCol } },
-  ];
+  const classMerges: XLSX.Range[] = [];
 
+  addSafeMerge(wsClass, classMerges, 0, 5, 0, lastDateCol, COLORS.darkSlate);
   setCell(wsClass, 0, 5, "Date (Ethiopian Calendar)", {
     font: { bold: true, color: { rgb: COLORS.white }, sz: 11 },
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navy } },
+    fill: { patternType: "solid", fgColor: { rgb: COLORS.darkSlate } },
     alignment: { horizontal: "center", vertical: "center" },
     border: THIN_BORDER,
   });
-  styleRange(wsClass, 0, 5, 0, lastDateCol, {
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navy } },
-    border: THIN_BORDER,
-  });
 
-  const baseHeaders = ["SN", "ID", "Name", "Course", "Class"];
-  baseHeaders.forEach((h, c) => {
+  ["SN", "ID", "Name", "Course", "Class"].forEach((h, c) => {
     setCell(wsClass, 2, c, h, {
       font: { bold: true, color: { rgb: COLORS.white }, sz: 10 },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.navyLight } },
+      fill: { patternType: "solid", fgColor: { rgb: COLORS.greenPrimary } },
       alignment: { horizontal: "center", vertical: "center" },
       border: THIN_BORDER,
     });
@@ -456,22 +469,18 @@ export function appendAllAttendanceSheets(params: {
 
   orderedSessions.forEach((ses, i) => {
     const sc = 5 + i * 2;
+    addSafeMerge(wsClass, classMerges, 1, sc, 1, sc + 1, COLORS.greenDark);
     setCell(wsClass, 1, sc, ses.ethiopianDate, {
       font: { bold: true, color: { rgb: COLORS.white }, sz: 10 },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.slate } },
+      fill: { patternType: "solid", fgColor: { rgb: COLORS.greenDark } },
       alignment: { horizontal: "center", vertical: "center" },
       border: THIN_BORDER,
     });
-    styleRange(wsClass, 1, sc, 1, sc + 1, {
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.slate } },
-      border: THIN_BORDER,
-    });
-    classMerges.push({ s: { r: 1, c: sc }, e: { r: 1, c: sc + 1 } });
 
     ["Status", "Check-In Time"].forEach((lbl, offset) => {
       setCell(wsClass, 2, sc + offset, lbl, {
         font: { bold: true, color: { rgb: COLORS.white }, sz: 10 },
-        fill: { patternType: "solid", fgColor: { rgb: COLORS.navyLight } },
+        fill: { patternType: "solid", fgColor: { rgb: COLORS.greenPrimary } },
         alignment: { horizontal: "center", vertical: "center" },
         border: THIN_BORDER,
       });
@@ -526,111 +535,111 @@ export function appendAllAttendanceSheets(params: {
     });
   });
 
-  const signRow = 3 + nStudents + 2;
+  const lastSession = orderedSessions[orderedSessions.length - 1];
+  const roomLabel = (room || lastSession?.department || "").trim();
+  const signRow = 3 + roster.length + 2;
   setCell(wsClass, signRow, 1, "Teacher / Instructor:", {
-    font: { bold: true, color: { rgb: COLORS.navy } },
+    font: { bold: true, color: { rgb: COLORS.darkSlate } },
   });
   setCell(wsClass, signRow, 2, instructor, {
     font: { color: { rgb: COLORS.text } },
   });
   setCell(wsClass, signRow + 1, 1, "Department Head:", {
-    font: { bold: true, color: { rgb: COLORS.navy } },
+    font: { bold: true, color: { rgb: COLORS.darkSlate } },
   });
   setCell(wsClass, signRow + 1, 2, deptHead, {
     font: { color: { rgb: COLORS.text } },
   });
 
+  if (roomLabel) {
+    setCell(wsClass, signRow + 2, 1, "Room:", {
+      font: { bold: true, color: { rgb: COLORS.darkSlate } },
+    });
+    setCell(wsClass, signRow + 2, 2, roomLabel, {
+      font: { color: { rgb: COLORS.text } },
+    });
+  }
+
   wsClass["!merges"] = classMerges;
   setSheetBounds(
     wsClass,
-    signRow + 2,
+    signRow + 3,
     lastDateCol,
-    [6, 15, 26, 28, 12, ...Array(nSessions * 2).fill(14)],
+    [6, 16, 28, 30, 12, ...Array(nSessions * 2).fill(15)],
     { 0: 24, 1: 22, 2: 22 },
   );
   XLSX.utils.book_append_sheet(wb, wsClass, classTab);
 
-  // Key Excel row numbers (1-indexed for formulas)
+  // Formula row coordinates (1-indexed)
   const classFirstDataRow = 4;
-  const classLastDataRow = Math.max(4, 3 + nStudents);
+  const classLastDataRow = 3 + nStudents;
   const rcSessionStartRow = 10;
-  const rcSessionEndRow = Math.max(10, 9 + nSessions);
+  const rcSessionEndRow = 9 + Math.max(1, nSessions);
   const rcTotalRow = rcSessionEndRow + 1;
   const rcStudentHeaderRow = rcTotalRow + 3;
   const rcStudentStartRow = rcStudentHeaderRow + 1;
-  const rcStudentEndRow = Math.max(
-    rcStudentStartRow,
-    rcStudentHeaderRow + nStudents,
-  );
+  const rcStudentEndRow = rcStudentHeaderRow + nStudents;
 
   // -------------------------------------------------------------------------
-  // TAB 4: Reports and Charts (Formula engine + visual bar column)
-  // Built before Tabs 2 & 3 only conceptually—order appended is 1,2,3,4
+  // TAB 4: Reports and Charts (Green KPI tiles + formulas + REPT bars)
   // -------------------------------------------------------------------------
   const wsCharts: XLSX.WorkSheet = {};
-  const chartMerges: XLSX.Range[] = [
-    { s: { r: 0, c: 1 }, e: { r: 0, c: 8 } },
-    { s: { r: 1, c: 1 }, e: { r: 1, c: 8 } },
-    { s: { r: 7, c: 1 }, e: { r: 7, c: 8 } },
-    {
-      s: { r: rcTotalRow + 1, c: 1 },
-      e: { r: rcTotalRow + 1, c: 8 },
-    },
-    {
-      s: { r: rcStudentHeaderRow - 2, c: 1 },
-      e: { r: rcStudentHeaderRow - 2, c: 8 },
-    },
-  ];
+  const chartMerges: XLSX.Range[] = [];
 
+  addSafeMerge(wsCharts, chartMerges, 0, 1, 0, 8, COLORS.white);
   setCell(wsCharts, 0, 1, course, {
-    font: { bold: true, sz: 15, color: { rgb: COLORS.white } },
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navy } },
+    font: { bold: true, sz: 16, color: { rgb: COLORS.darkSlate } },
     alignment: { vertical: "center", horizontal: "left" },
   });
-  styleRange(wsCharts, 0, 1, 0, 8, {
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navy } },
-  });
 
+  addSafeMerge(wsCharts, chartMerges, 1, 1, 1, 8, COLORS.greenSub);
   setCell(
     wsCharts,
     1,
     1,
     `Class ${classSection}  ·  Ethiopian calendar  ·  Instructor: ${instructor}  ·  Department head: ${deptHead}`,
     {
-      font: { sz: 10, color: { rgb: COLORS.navy } },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.bannerSub } },
+      font: { sz: 10, color: { rgb: COLORS.muted } },
       alignment: { vertical: "center" },
     },
   );
-  styleRange(wsCharts, 1, 1, 1, 8, {
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.bannerSub } },
-  });
 
-  // KPI strip (row 4 labels, row 5 formulas)
+  // KPI strip (row 4 labels, row 5 solid colored tiles matching screenshot)
   const rcKpis = [
     {
       label: "Students",
-      formula: `COUNTA(${classRef}!C${classFirstDataRow}:C${classLastDataRow})`,
+      formula: hasStudents
+        ? `COUNTA(${classRef}!C${classFirstDataRow}:C${classLastDataRow})`
+        : undefined,
+      value: hasStudents ? undefined : 0,
+      bg: COLORS.greenBright,
       fmt: "0",
     },
     {
       label: "Sessions",
       formula: `COUNTIF(${classRef}!A3:${colLetter(lastDateCol)}3,"Status")`,
+      bg: COLORS.greenBright,
       fmt: "0",
     },
     {
       label: "Average attendance",
       formula: `IFERROR(C${rcTotalRow}/(C${rcTotalRow}+D${rcTotalRow}),0)`,
+      bg: COLORS.greenBright,
       fmt: "0%",
     },
     {
       label: "At-risk students",
-      formula: `COUNTIF(H${rcStudentStartRow}:H${rcStudentEndRow},"At risk")`,
+      formula: hasStudents
+        ? `COUNTIF(H${rcStudentStartRow}:H${rcStudentEndRow},"At risk")`
+        : undefined,
+      value: hasStudents ? undefined : 0,
+      bg: COLORS.redAlert,
       fmt: "0",
     },
     {
       label: "Minimum required",
       value: 0.75,
+      bg: COLORS.greenBright,
       fmt: "0%",
     },
   ];
@@ -638,73 +647,47 @@ export function appendAllAttendanceSheets(params: {
   rcKpis.forEach((k, i) => {
     const c = 1 + i;
     setCell(wsCharts, 3, c, k.label, {
-      font: { bold: true, sz: 9, color: { rgb: COLORS.muted } },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
-      alignment: { horizontal: "center", vertical: "center" },
-      border: CARD_BORDER,
-    });
-    if ("formula" in k && k.formula) {
-      setCell(
-        wsCharts,
-        4,
-        c,
-        null,
-        {
-          font: { bold: true, sz: 14, color: { rgb: COLORS.navy } },
-          fill: { patternType: "solid", fgColor: { rgb: COLORS.white } },
-          alignment: { horizontal: "center", vertical: "center" },
-          border: THIN_BORDER,
-        },
-        k.formula,
-        k.fmt,
-      );
-    } else {
-      setCell(
-        wsCharts,
-        4,
-        c,
-        (k as any).value,
-        {
-          font: { bold: true, sz: 14, color: { rgb: COLORS.navy } },
-          fill: { patternType: "solid", fgColor: { rgb: COLORS.white } },
-          alignment: { horizontal: "center", vertical: "center" },
-          border: THIN_BORDER,
-        },
-        undefined,
-        k.fmt,
-      );
-    }
-  });
-
-  // Attendance by session table
-  setCell(wsCharts, 7, 1, "Attendance by session", {
-    font: { bold: true, sz: 11, color: { rgb: COLORS.white } },
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navyLight } },
-    alignment: { vertical: "center" },
-  });
-  styleRange(wsCharts, 7, 1, 7, 8, {
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navyLight } },
-  });
-
-  [
-    "Session date",
-    "Attended",
-    "Absent",
-    "Excused",
-    "Rate",
-    "Visual Distribution",
-  ].forEach((h, i) => {
-    const col = 1 + i;
-    setCell(wsCharts, 8, col, h, {
-      font: { bold: true, sz: 10, color: { rgb: COLORS.navy } },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.bannerSub } },
-      alignment: {
-        horizontal: i === 0 ? "left" : "center",
-        vertical: "center",
-      },
+      font: { bold: true, sz: 9.5, color: { rgb: COLORS.muted } },
+      fill: { patternType: "solid", fgColor: { rgb: COLORS.white } },
+      alignment: { horizontal: "left", vertical: "center" },
       border: THIN_BORDER,
     });
+    setCell(
+      wsCharts,
+      4,
+      c,
+      k.value ?? null,
+      {
+        font: { bold: true, sz: 16, color: { rgb: COLORS.white } },
+        fill: { patternType: "solid", fgColor: { rgb: k.bg } },
+        alignment: { horizontal: "left", vertical: "center" },
+        border: THIN_BORDER,
+      },
+      k.formula,
+      k.fmt,
+    );
   });
+
+  // Attendance by session
+  addSafeMerge(wsCharts, chartMerges, 7, 1, 7, 6, COLORS.white);
+  setCell(wsCharts, 7, 1, "Attendance by session", {
+    font: { bold: true, sz: 12, color: { rgb: COLORS.darkSlate } },
+    alignment: { vertical: "center" },
+  });
+
+  ["Session date", "Attended", "Absent", "Excused", "Rate", "Bar"].forEach(
+    (h, i) => {
+      setCell(wsCharts, 8, 1 + i, h, {
+        font: { bold: true, sz: 10, color: { rgb: COLORS.white } },
+        fill: { patternType: "solid", fgColor: { rgb: COLORS.greenBright } },
+        alignment: {
+          horizontal: i === 0 ? "left" : "center",
+          vertical: "center",
+        },
+        border: THIN_BORDER,
+      });
+    },
+  );
 
   orderedSessions.forEach((ses, i) => {
     const r = 9 + i;
@@ -724,9 +707,8 @@ export function appendAllAttendanceSheets(params: {
       2,
       null,
       {
-        font: { color: { rgb: COLORS.okText }, bold: true },
-        fill: { patternType: "solid", fgColor: { rgb: bg } },
         alignment: { horizontal: "center" },
+        fill: { patternType: "solid", fgColor: { rgb: bg } },
         border: THIN_BORDER,
       },
       `COUNTIF(${rangeRef},"Attended")`,
@@ -738,9 +720,8 @@ export function appendAllAttendanceSheets(params: {
       3,
       null,
       {
-        font: { color: { rgb: COLORS.riskText } },
-        fill: { patternType: "solid", fgColor: { rgb: bg } },
         alignment: { horizontal: "center" },
+        fill: { patternType: "solid", fgColor: { rgb: bg } },
         border: THIN_BORDER,
       },
       `COUNTIF(${rangeRef},"Absent")`,
@@ -752,9 +733,8 @@ export function appendAllAttendanceSheets(params: {
       4,
       null,
       {
-        font: { color: { rgb: COLORS.warnText } },
-        fill: { patternType: "solid", fgColor: { rgb: bg } },
         alignment: { horizontal: "center" },
+        fill: { patternType: "solid", fgColor: { rgb: bg } },
         border: THIN_BORDER,
       },
       `COUNTIF(${rangeRef},"Excused")`,
@@ -766,34 +746,31 @@ export function appendAllAttendanceSheets(params: {
       5,
       null,
       {
-        font: { bold: true, color: { rgb: COLORS.navy } },
-        fill: { patternType: "solid", fgColor: { rgb: bg } },
+        font: { bold: true },
         alignment: { horizontal: "center" },
+        fill: { patternType: "solid", fgColor: { rgb: bg } },
         border: THIN_BORDER,
       },
       `IFERROR(C${excelRow}/(C${excelRow}+D${excelRow}),0)`,
       "0%",
     );
-    // In-cell visual bar chart (Option A: 100% offline compatible)
     setCell(
       wsCharts,
       r,
       6,
       null,
       {
-        font: { name: "Consolas", color: { rgb: COLORS.navy }, sz: 10 },
+        font: { name: "Consolas", sz: 9, color: { rgb: COLORS.greenPrimary } },
         fill: { patternType: "solid", fgColor: { rgb: bg } },
-        alignment: { horizontal: "left" },
         border: THIN_BORDER,
       },
-      `IF(ISNUMBER(F${excelRow}),REPT("█",ROUND(F${excelRow}*12,0))&REPT("░",12-ROUND(F${excelRow}*12,0)),"")`,
+      `IF(ISNUMBER(F${excelRow}),REPT("█",ROUND(F${excelRow}*10,0))&REPT("░",10-ROUND(F${excelRow}*10,0)),"")`,
     );
   });
 
-  // Total row
   const totR = rcTotalRow - 1;
   setCell(wsCharts, totR, 1, "Total", {
-    font: { bold: true, color: { rgb: COLORS.navy } },
+    font: { bold: true, color: { rgb: COLORS.darkSlate } },
     fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
     border: THIN_BORDER,
   });
@@ -803,9 +780,9 @@ export function appendAllAttendanceSheets(params: {
     2,
     null,
     {
-      font: { bold: true, color: { rgb: COLORS.okText } },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
+      font: { bold: true },
       alignment: { horizontal: "center" },
+      fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
       border: THIN_BORDER,
     },
     `SUM(C${rcSessionStartRow}:C${rcSessionEndRow})`,
@@ -817,9 +794,9 @@ export function appendAllAttendanceSheets(params: {
     3,
     null,
     {
-      font: { bold: true, color: { rgb: COLORS.riskText } },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
+      font: { bold: true },
       alignment: { horizontal: "center" },
+      fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
       border: THIN_BORDER,
     },
     `SUM(D${rcSessionStartRow}:D${rcSessionEndRow})`,
@@ -831,9 +808,9 @@ export function appendAllAttendanceSheets(params: {
     4,
     null,
     {
-      font: { bold: true, color: { rgb: COLORS.warnText } },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
+      font: { bold: true },
       alignment: { horizontal: "center" },
+      fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
       border: THIN_BORDER,
     },
     `SUM(E${rcSessionStartRow}:E${rcSessionEndRow})`,
@@ -845,9 +822,9 @@ export function appendAllAttendanceSheets(params: {
     5,
     null,
     {
-      font: { bold: true, color: { rgb: COLORS.navy } },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
+      font: { bold: true },
       alignment: { horizontal: "center" },
+      fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
       border: THIN_BORDER,
     },
     `IFERROR(C${rcTotalRow}/(C${rcTotalRow}+D${rcTotalRow}),0)`,
@@ -859,13 +836,26 @@ export function appendAllAttendanceSheets(params: {
     6,
     null,
     {
-      font: { name: "Consolas", bold: true, color: { rgb: COLORS.navy } },
+      font: {
+        name: "Consolas",
+        bold: true,
+        color: { rgb: COLORS.greenPrimary },
+      },
       fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
       border: THIN_BORDER,
     },
-    `IF(ISNUMBER(F${rcTotalRow}),REPT("█",ROUND(F${rcTotalRow}*12,0))&REPT("░",12-ROUND(F${rcTotalRow}*12,0)),"")`,
+    `IF(ISNUMBER(F${rcTotalRow}),REPT("█",ROUND(F${rcTotalRow}*10,0))&REPT("░",10-ROUND(F${rcTotalRow}*10,0)),"")`,
   );
 
+  addSafeMerge(
+    wsCharts,
+    chartMerges,
+    rcTotalRow,
+    1,
+    rcTotalRow,
+    6,
+    COLORS.white,
+  );
   setCell(
     wsCharts,
     rcTotalRow,
@@ -874,14 +864,18 @@ export function appendAllAttendanceSheets(params: {
     { font: { italic: true, sz: 9, color: { rgb: COLORS.muted } } },
   );
 
-  // Attendance by student table
+  // Attendance by student
+  addSafeMerge(
+    wsCharts,
+    chartMerges,
+    rcStudentHeaderRow - 2,
+    1,
+    rcStudentHeaderRow - 2,
+    8,
+    COLORS.white,
+  );
   setCell(wsCharts, rcStudentHeaderRow - 2, 1, "Attendance by student", {
-    font: { bold: true, sz: 11, color: { rgb: COLORS.white } },
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navyLight } },
-    alignment: { vertical: "center" },
-  });
-  styleRange(wsCharts, rcStudentHeaderRow - 2, 1, rcStudentHeaderRow - 2, 8, {
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navyLight } },
+    font: { bold: true, sz: 12, color: { rgb: COLORS.darkSlate } },
   });
 
   [
@@ -895,8 +889,8 @@ export function appendAllAttendanceSheets(params: {
     "Bar",
   ].forEach((h, i) => {
     setCell(wsCharts, rcStudentHeaderRow - 1, 1 + i, h, {
-      font: { bold: true, sz: 10, color: { rgb: COLORS.navy } },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.bannerSub } },
+      font: { bold: true, sz: 10, color: { rgb: COLORS.white } },
+      fill: { patternType: "solid", fgColor: { rgb: COLORS.greenBright } },
       alignment: { horizontal: i <= 1 ? "left" : "center", vertical: "center" },
       border: THIN_BORDER,
     });
@@ -916,7 +910,6 @@ export function appendAllAttendanceSheets(params: {
       1,
       null,
       {
-        font: { color: { rgb: COLORS.text } },
         fill: { patternType: "solid", fgColor: { rgb: bg } },
         border: THIN_BORDER,
       },
@@ -928,7 +921,6 @@ export function appendAllAttendanceSheets(params: {
       2,
       null,
       {
-        font: { color: { rgb: COLORS.muted } },
         fill: { patternType: "solid", fgColor: { rgb: bg } },
         border: THIN_BORDER,
       },
@@ -1006,7 +998,7 @@ export function appendAllAttendanceSheets(params: {
       8,
       null,
       {
-        font: { name: "Consolas", sz: 9, color: { rgb: COLORS.navy } },
+        font: { name: "Consolas", sz: 9, color: { rgb: COLORS.greenPrimary } },
         fill: { patternType: "solid", fgColor: { rgb: bg } },
         border: THIN_BORDER,
       },
@@ -1019,65 +1011,100 @@ export function appendAllAttendanceSheets(params: {
     wsCharts,
     rcStudentEndRow + 1,
     8,
-    [3, 25, 16, 12, 12, 12, 12, 14, 16],
-    { 0: 30, 1: 20, 3: 18, 4: 26, 7: 22, 8: 20 },
+    [3, 26, 16, 13, 13, 13, 20, 14, 15],
+    { 0: 30, 1: 20, 3: 18, 4: 30, 7: 22, 8: 22 },
   );
 
   // -------------------------------------------------------------------------
-  // TAB 2: Status Report (Executive Overview Dashboard)
+  // TAB 2: Status Report
   // -------------------------------------------------------------------------
   const wsStatus: XLSX.WorkSheet = {};
-  const statusMaxCol = Math.max(10, 6 + nSessions);
-  const statusMerges: XLSX.Range[] = [
-    { s: { r: 1, c: 1 }, e: { r: 1, c: statusMaxCol } },
-    { s: { r: 2, c: 1 }, e: { r: 2, c: statusMaxCol } },
-    { s: { r: 8, c: 1 }, e: { r: 8, c: 5 } },
-    { s: { r: 8, c: 6 }, e: { r: 8, c: statusMaxCol } },
-  ];
+  const statusMaxCol = Math.max(10, 5 + nSessions + 5);
+  const statusMerges: XLSX.Range[] = [];
 
+  addSafeMerge(
+    wsStatus,
+    statusMerges,
+    1,
+    1,
+    1,
+    statusMaxCol,
+    COLORS.greenBright,
+  );
   setCell(wsStatus, 1, 1, "ATTENDANCE STATUS REPORT — EXECUTIVE OVERVIEW", {
     font: { bold: true, sz: 15, color: { rgb: COLORS.white } },
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navy } },
     alignment: { vertical: "center", horizontal: "left" },
   });
-  styleRange(wsStatus, 1, 1, 1, statusMaxCol, {
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navy } },
-  });
 
+  addSafeMerge(
+    wsStatus,
+    statusMerges,
+    2,
+    1,
+    2,
+    statusMaxCol,
+    COLORS.greenPrimary,
+  );
   setCell(
     wsStatus,
     2,
     1,
     `Course: ${course}  |  Class: Class ${classSection}  |  Calendar: Ethiopian (E.C.)  |  Instructor: ${instructor}  |  Dept. Head: ${deptHead}`,
     {
-      font: { sz: 10, color: { rgb: COLORS.navy } },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.bannerSub } },
+      font: { sz: 10, color: { rgb: COLORS.white } },
       alignment: { vertical: "center" },
     },
   );
-  styleRange(wsStatus, 2, 1, 2, statusMaxCol, {
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.bannerSub } },
-  });
 
-  // KPI strip (rows 5 & 6)
   const statusKpis = [
-    { label: "OVERALL", col: 1, formula: `${rcRef}!D5`, fmt: "0%" },
-    { label: "STUDENTS", col: 2, formula: `${rcRef}!B5`, fmt: "0" },
-    { label: "SESSIONS", col: 3, formula: `${rcRef}!C5`, fmt: "0" },
-    { label: "AT-RISK (<75%)", col: 4, formula: `${rcRef}!E5`, fmt: "0" },
-    { label: "THRESHOLD", col: 5, formula: `${rcRef}!F5`, fmt: "0%" },
+    {
+      label: "OVERALL",
+      col: 1,
+      formula: `${rcRef}!D5`,
+      bg: COLORS.greenPrimary,
+      fmt: "0%",
+    },
+    {
+      label: "STUDENTS",
+      col: 2,
+      formula: `${rcRef}!B5`,
+      bg: COLORS.darkSlate,
+      fmt: "0",
+    },
+    {
+      label: "SESSIONS",
+      col: 3,
+      formula: `${rcRef}!C5`,
+      bg: COLORS.darkSlate,
+      fmt: "0",
+    },
+    {
+      label: "AT-RISK (<75%)",
+      col: 4,
+      formula: `${rcRef}!E5`,
+      bg: COLORS.redAlert,
+      fmt: "0",
+    },
+    {
+      label: "THRESHOLD",
+      col: 5,
+      formula: `${rcRef}!F5`,
+      bg: COLORS.amberCard,
+      fmt: "0%",
+    },
     {
       label: "STATUS",
       col: 6,
       formula: `IF(${rcRef}!E5=0,"ON TRACK","ACTION NEEDED")`,
+      bg: COLORS.greenDark,
     },
   ];
   statusKpis.forEach((k) => {
     setCell(wsStatus, 4, k.col, k.label, {
-      font: { bold: true, sz: 9, color: { rgb: COLORS.muted } },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
+      font: { bold: true, sz: 9.5, color: { rgb: COLORS.white } },
+      fill: { patternType: "solid", fgColor: { rgb: k.bg } },
       alignment: { horizontal: "center", vertical: "center" },
-      border: CARD_BORDER,
+      border: THIN_BORDER,
     });
     setCell(
       wsStatus,
@@ -1085,7 +1112,7 @@ export function appendAllAttendanceSheets(params: {
       k.col,
       null,
       {
-        font: { bold: true, sz: 13, color: { rgb: COLORS.navy } },
+        font: { bold: true, sz: 13, color: { rgb: COLORS.darkSlate } },
         fill: { patternType: "solid", fgColor: { rgb: COLORS.white } },
         alignment: { horizontal: "center", vertical: "center" },
         border: THIN_BORDER,
@@ -1095,20 +1122,21 @@ export function appendAllAttendanceSheets(params: {
     );
   });
 
-  // Callout headers
+  addSafeMerge(wsStatus, statusMerges, 8, 1, 8, 5, COLORS.greenPrimary);
   setCell(wsStatus, 8, 1, "KEY HIGHLIGHTS & SESSION SUMMARY", {
     font: { bold: true, sz: 10, color: { rgb: COLORS.white } },
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navyLight } },
   });
-  styleRange(wsStatus, 8, 1, 8, 5, {
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navyLight } },
-  });
+  addSafeMerge(
+    wsStatus,
+    statusMerges,
+    8,
+    6,
+    8,
+    statusMaxCol,
+    COLORS.greenPrimary,
+  );
   setCell(wsStatus, 8, 6, "DEPARTMENT HEAD ACTION REQUIRED", {
     font: { bold: true, sz: 10, color: { rgb: COLORS.white } },
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.slate } },
-  });
-  styleRange(wsStatus, 8, 6, 8, statusMaxCol, {
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.slate } },
   });
 
   const highlights = [
@@ -1116,7 +1144,7 @@ export function appendAllAttendanceSheets(params: {
       .slice(0, 3)
       .map(
         (s, i) =>
-          `• Session ${i + 1} (${s.date}): ${s.att}/${nStudents} attended (${s.rate}%)`,
+          `• Session ${i + 1} (${s.date}): ${s.att}/${roster.length} attended (${s.rate}%)`,
       ),
     "• Excused absences are excluded from attendance rate calculations",
     "• Full formulas & session bars available on 'Reports and Charts'",
@@ -1131,21 +1159,18 @@ export function appendAllAttendanceSheets(params: {
 
   for (let i = 0; i < 4; i++) {
     const r = 9 + i;
-    statusMerges.push({ s: { r, c: 1 }, e: { r, c: 5 } });
-    statusMerges.push({ s: { r, c: 6 }, e: { r, c: statusMaxCol } });
+    addSafeMerge(wsStatus, statusMerges, r, 1, r, 5, COLORS.greenSub);
+    addSafeMerge(wsStatus, statusMerges, r, 6, r, statusMaxCol, COLORS.cardBg);
     setCell(wsStatus, r, 1, highlights[i] || "", {
       font: { sz: 9.5, color: { rgb: COLORS.text } },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
       border: THIN_BORDER,
     });
     setCell(wsStatus, r, 6, actions[i] || "", {
       font: { sz: 9.5, color: { rgb: COLORS.text } },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
       border: THIN_BORDER,
     });
   }
 
-  // Student table header
   const stHeaderRow = 14;
   const stHeaders = [
     "SN",
@@ -1162,7 +1187,7 @@ export function appendAllAttendanceSheets(params: {
   stHeaders.forEach((h, i) => {
     setCell(wsStatus, stHeaderRow, 1 + i, h, {
       font: { bold: true, sz: 10, color: { rgb: COLORS.white } },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.navy } },
+      fill: { patternType: "solid", fgColor: { rgb: COLORS.greenPrimary } },
       alignment: {
         horizontal: i === 2 ? "left" : "center",
         vertical: "center",
@@ -1177,7 +1202,8 @@ export function appendAllAttendanceSheets(params: {
     const rcRow = rcStudentStartRow + idx;
     const excelRow = r + 1;
     const bg = idx % 2 === 1 ? COLORS.zebra : COLORS.white;
-    const rateCol = colLetter(4 + nSessions);
+    const attCol = 4 + nSessions;
+    const rateCol = colLetter(attCol + 2);
 
     const cellStyle = {
       font: { sz: 9.5, color: { rgb: COLORS.text } },
@@ -1209,7 +1235,6 @@ export function appendAllAttendanceSheets(params: {
       );
     });
 
-    const attCol = 4 + nSessions;
     setCell(wsStatus, r, attCol, null, cellStyle, `${rcRef}!D${rcRow}`, "0");
     setCell(
       wsStatus,
@@ -1227,7 +1252,7 @@ export function appendAllAttendanceSheets(params: {
       null,
       {
         ...cellStyle,
-        font: { bold: true, sz: 9.5, color: { rgb: COLORS.navy } },
+        font: { bold: true, sz: 9.5, color: { rgb: COLORS.darkSlate } },
       },
       `${rcRef}!G${rcRow}`,
       "0%",
@@ -1238,7 +1263,7 @@ export function appendAllAttendanceSheets(params: {
       attCol + 3,
       null,
       {
-        font: { name: "Consolas", sz: 9, color: { rgb: COLORS.navy } },
+        font: { name: "Consolas", sz: 9, color: { rgb: COLORS.greenPrimary } },
         fill: { patternType: "solid", fgColor: { rgb: bg } },
         border: THIN_BORDER,
       },
@@ -1258,55 +1283,40 @@ export function appendAllAttendanceSheets(params: {
   wsStatus["!merges"] = statusMerges;
   setSheetBounds(
     wsStatus,
-    stHeaderRow + nStudents + 2,
-    Math.max(statusMaxCol, 4 + nSessions + 5),
-    [3, 7, 14, 24, ...Array(nSessions).fill(10), 7, 7, 9, 14, 11, 14],
-    { 1: 30, 2: 20, 4: 18, 5: 28, 8: 22, [stHeaderRow]: 22 },
+    stHeaderRow + roster.length + 2,
+    statusMaxCol,
+    [3, 7, 15, 25, ...Array(nSessions).fill(10), 7, 7, 9, 14, 11, 15],
+    { 1: 30, 2: 20, 4: 20, 5: 28, 8: 22, [stHeaderRow]: 22 },
   );
 
   // -------------------------------------------------------------------------
-  // TAB 3: Executive Report (Tactical Summary)
+  // TAB 3: Executive Report
   // -------------------------------------------------------------------------
   const wsExec: XLSX.WorkSheet = {};
   const execMaxCol = 7;
-  const execMerges: XLSX.Range[] = [
-    { s: { r: 1, c: 1 }, e: { r: 1, c: execMaxCol } },
-    { s: { r: 2, c: 1 }, e: { r: 2, c: execMaxCol } },
-    { s: { r: 4, c: 1 }, e: { r: 4, c: 2 } },
-    { s: { r: 4, c: 5 }, e: { r: 4, c: 7 } },
-    { s: { r: 6, c: 1 }, e: { r: 6, c: execMaxCol } },
-    { s: { r: 7, c: 1 }, e: { r: 7, c: 2 } },
-    { s: { r: 7, c: 3 }, e: { r: 7, c: 4 } },
-    { s: { r: 7, c: 5 }, e: { r: 7, c: 7 } },
-    { s: { r: 9, c: 1 }, e: { r: 9, c: execMaxCol } },
-  ];
+  const execMerges: XLSX.Range[] = [];
 
-  setCell(wsExec, 1, 1, "WEEKLY TACTICAL  |  EXECUTIVE SUMMARY", {
-    font: { bold: true, sz: 9, color: { rgb: COLORS.bannerSub } },
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navy } },
+  addSafeMerge(wsExec, execMerges, 1, 1, 1, execMaxCol, COLORS.white);
+  setCell(wsExec, 1, 1, "CHAPTER 3  |  WEEKLY TACTICAL", {
+    font: { bold: true, sz: 9.5, color: { rgb: COLORS.muted } },
   });
-  styleRange(wsExec, 1, 1, 1, execMaxCol, {
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navy } },
-  });
+
+  addSafeMerge(wsExec, execMerges, 2, 1, 2, execMaxCol, COLORS.white);
   setCell(wsExec, 2, 1, "Executive Attendance Status Report", {
-    font: { bold: true, sz: 16, color: { rgb: COLORS.white } },
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navy } },
-    alignment: { vertical: "center" },
-  });
-  styleRange(wsExec, 2, 1, 2, execMaxCol, {
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navy } },
+    font: { bold: true, sz: 16, color: { rgb: COLORS.darkSlate } },
   });
 
-  // Meta bar
   const metaStyle = {
-    font: { bold: true, sz: 9.5, color: { rgb: COLORS.navy } },
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.bannerSub } },
+    font: { bold: true, sz: 9.5, color: { rgb: COLORS.darkSlate } },
+    fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
     border: THIN_BORDER,
     alignment: { vertical: "center", horizontal: "center" },
   };
+  addSafeMerge(wsExec, execMerges, 4, 1, 4, 2, COLORS.cardBg);
   setCell(wsExec, 4, 1, `COURSE: ${course}`, metaStyle);
   setCell(wsExec, 4, 3, `CLASS: Class ${classSection}`, metaStyle);
   setCell(wsExec, 4, 4, `INSTRUCTOR: ${instructor}`, metaStyle);
+  addSafeMerge(wsExec, execMerges, 4, 5, 4, 7, COLORS.greenSub);
   setCell(
     wsExec,
     4,
@@ -1314,61 +1324,56 @@ export function appendAllAttendanceSheets(params: {
     null,
     {
       ...metaStyle,
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
+      fill: { patternType: "solid", fgColor: { rgb: COLORS.greenSub } },
     },
     `"STATUS: "&IF(${rcRef}!E5=0,"ON PLAN","ACTION NEEDED")`,
   );
 
-  // Milestones timeline
+  addSafeMerge(wsExec, execMerges, 6, 1, 6, execMaxCol, COLORS.greenPrimary);
   setCell(wsExec, 6, 1, "MILESTONES — SESSION TIMELINE", {
     font: { bold: true, sz: 10, color: { rgb: COLORS.white } },
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navyLight } },
-  });
-  styleRange(wsExec, 6, 1, 6, execMaxCol, {
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navyLight } },
   });
 
   const firstStat = sessionStats[0];
   const lastStat = sessionStats[sessionStats.length - 1];
   const milestoneStyle = {
     font: { sz: 9.5, color: { rgb: COLORS.text } },
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.cardBg } },
-    border: CARD_BORDER,
+    fill: { patternType: "solid", fgColor: { rgb: COLORS.greenSub } },
+    border: THIN_BORDER,
     alignment: { wrapText: true, vertical: "center", horizontal: "center" },
   };
+  addSafeMerge(wsExec, execMerges, 7, 1, 7, 2, COLORS.greenSub);
   setCell(
     wsExec,
     7,
     1,
     firstStat
-      ? `First Session — ${shortEthDate(firstStat.date)}\n${firstStat.att}/${nStudents} attended (${firstStat.rate}%)`
+      ? `Session 1 — ${shortEthDate(firstStat.date)}\n${firstStat.att}/${roster.length} attended (${firstStat.rate}%)`
       : "No session recorded",
     milestoneStyle,
   );
+  addSafeMerge(wsExec, execMerges, 7, 3, 7, 4, COLORS.greenSub);
   setCell(
     wsExec,
     7,
     3,
     lastStat
-      ? `Latest Session — ${shortEthDate(lastStat.date)}\n${lastStat.att}/${nStudents} attended (${lastStat.rate}%)`
+      ? `Latest — ${shortEthDate(lastStat.date)}\n${lastStat.att}/${roster.length} attended (${lastStat.rate}%)`
       : "No session recorded",
     milestoneStyle,
   );
+  addSafeMerge(wsExec, execMerges, 7, 5, 7, 7, COLORS.greenSub);
   setCell(
     wsExec,
     7,
     5,
-    `Next Session Target\n75%+ attendance · Dept. review`,
+    "Next Session Target\n75%+ attendance · Dept. review",
     milestoneStyle,
   );
 
-  // Student tracker
+  addSafeMerge(wsExec, execMerges, 9, 1, 9, execMaxCol, COLORS.greenPrimary);
   setCell(wsExec, 9, 1, "MILESTONES — STUDENT ATTENDANCE TRACKER", {
     font: { bold: true, sz: 10, color: { rgb: COLORS.white } },
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navyLight } },
-  });
-  styleRange(wsExec, 9, 1, 9, execMaxCol, {
-    fill: { patternType: "solid", fgColor: { rgb: COLORS.navyLight } },
   });
 
   [
@@ -1381,8 +1386,8 @@ export function appendAllAttendanceSheets(params: {
     "Owner",
   ].forEach((h, i) => {
     setCell(wsExec, 10, 1 + i, h, {
-      font: { bold: true, sz: 9.5, color: { rgb: COLORS.navy } },
-      fill: { patternType: "solid", fgColor: { rgb: COLORS.bannerSub } },
+      font: { bold: true, sz: 9.5, color: { rgb: COLORS.darkSlate } },
+      fill: { patternType: "solid", fgColor: { rgb: COLORS.zebra } },
       alignment: { horizontal: i === 0 ? "left" : "center" },
       border: THIN_BORDER,
     });
@@ -1412,8 +1417,20 @@ export function appendAllAttendanceSheets(params: {
       ...cs,
       alignment: { horizontal: "left", vertical: "center" },
     });
-    setCell(wsExec, r, 2, firstStatus, cs);
-    setCell(wsExec, r, 3, lastStatus, cs);
+    setCell(wsExec, r, 2, firstStatus, {
+      ...cs,
+      fill: {
+        patternType: "solid",
+        fgColor: { rgb: STATUS_FILLS[firstStatus] || bg },
+      },
+    });
+    setCell(wsExec, r, 3, lastStatus, {
+      ...cs,
+      fill: {
+        patternType: "solid",
+        fgColor: { rgb: STATUS_FILLS[lastStatus] || bg },
+      },
+    });
     setCell(wsExec, r, 4, "-", cs);
     setCell(
       wsExec,
@@ -1435,16 +1452,57 @@ export function appendAllAttendanceSheets(params: {
     setCell(wsExec, r, 7, deptHead, cs);
   });
 
+  const issuesHdrRow = 11 + roster.length + 2;
+  addSafeMerge(
+    wsExec,
+    execMerges,
+    issuesHdrRow,
+    1,
+    issuesHdrRow,
+    4,
+    COLORS.redDark,
+  );
+  setCell(wsExec, issuesHdrRow, 1, "KEY ISSUES", {
+    font: { bold: true, sz: 10, color: { rgb: COLORS.white } },
+  });
+  addSafeMerge(
+    wsExec,
+    execMerges,
+    issuesHdrRow,
+    5,
+    issuesHdrRow,
+    7,
+    COLORS.darkSlate,
+  );
+  setCell(wsExec, issuesHdrRow, 5, "SUPPORT NEEDED", {
+    font: { bold: true, sz: 10, color: { rgb: COLORS.white } },
+  });
+
+  const supportLines = [
+    "• Follow up with at-risk students (<75%)",
+    "• Confirm check-in timestamps for sessions",
+    "• Archive signed copy for audit records",
+    "• Review next session's attendance target",
+  ];
+  supportLines.forEach((line, i) => {
+    const r = issuesHdrRow + 1 + i;
+    addSafeMerge(wsExec, execMerges, r, 5, r, 7, COLORS.cardBg);
+    setCell(wsExec, r, 5, line, {
+      font: { sz: 9.5, color: { rgb: COLORS.text } },
+      border: THIN_BORDER,
+    });
+  });
+
   wsExec["!merges"] = execMerges;
   setSheetBounds(
     wsExec,
-    11 + nStudents + 1,
+    issuesHdrRow + 5,
     execMaxCol,
-    [3, 30, 14, 14, 10, 10, 12, 16],
+    [3, 34, 15, 15, 16, 11, 13, 18],
     { 1: 18, 2: 28, 4: 22, 6: 22, 7: 34, 9: 22, 10: 20 },
   );
 
-  // Append all 4 tabs in exact order
+  // Append remaining tabs in workbook order
   XLSX.utils.book_append_sheet(wb, wsStatus, REPORT_SHEET_NAMES.status);
   XLSX.utils.book_append_sheet(wb, wsExec, REPORT_SHEET_NAMES.executive);
   XLSX.utils.book_append_sheet(wb, wsCharts, REPORT_SHEET_NAMES.charts);
@@ -1455,10 +1513,11 @@ export async function exportSessionsToStyledExcel(params: {
   rosterStudents?: { id: string; name: string }[];
   course: string;
   classSection: string;
+  room?: string;
   staffProfile: StaffProfile;
   mode?: ExportMode;
 }): Promise<boolean> {
-  const { sessions, rosterStudents, course, classSection, staffProfile } =
+  const { sessions, rosterStudents, course, classSection, room, staffProfile } =
     params;
   if (sessions.length === 0) return false;
 
@@ -1475,6 +1534,7 @@ export async function exportSessionsToStyledExcel(params: {
     rosterStudents,
     course: resolvedCourse,
     classSection: resolvedSection,
+    room,
     staffProfile,
   });
 

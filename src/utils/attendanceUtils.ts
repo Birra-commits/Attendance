@@ -155,23 +155,46 @@ export function parseCleanStudentRows(ws: XLSX.WorkSheet): {
   return { students, duplicateIdsRemoved };
 }
 
-export function getTodayEthiopian(): EthiopianDateParts {
-  const now = new Date();
-  const jd = Math.floor(now.getTime() / 86400000) + 2440587.5;
-  const r = (jd - 1723856) % 1461;
+export function gregorianToEthiopian(
+  gYear: number,
+  gMonth: number,
+  gDay: number,
+): EthiopianDateParts {
+  const a = Math.floor((14 - gMonth) / 12);
+  const y = gYear + 4800 - a;
+  const m = gMonth + 12 * a - 3;
+  const jdn =
+    gDay +
+    Math.floor((153 * m + 2) / 5) +
+    365 * y +
+    Math.floor(y / 4) -
+    Math.floor(y / 100) +
+    Math.floor(y / 400) -
+    32045;
+
+  const r = (jdn - 1723856) % 1461;
   const n = (r % 365) + 365 * Math.floor(r / 1460);
   const year =
-    4 * Math.floor((jd - 1723856) / 1461) +
+    4 * Math.floor((jdn - 1723856) / 1461) +
     Math.floor(r / 365) -
     Math.floor(r / 1460);
   const monthIndex = Math.floor(n / 30);
-  const day = Math.floor(n % 30) + 1;
+  const day = (n % 30) + 1;
 
   return {
     month: ETHIOPIAN_MONTHS[monthIndex] ?? "Tahsas",
     day: String(day).padStart(2, "0"),
     year: String(year),
   };
+}
+
+export function getTodayEthiopian(): EthiopianDateParts {
+  const now = new Date();
+  return gregorianToEthiopian(
+    now.getFullYear(),
+    now.getMonth() + 1,
+    now.getDate(),
+  );
 }
 
 export function formatEthiopianDate({
@@ -213,7 +236,7 @@ export async function pickAndParseRosterExcel(): Promise<ParsedRosterResult | nu
   }));
 
   const sourceLabel = `${firstSheetName} ${file.name}`;
-  const match = sourceLabel.match(/(?:section|class)\s*([A-F])/i);
+  const match = sourceLabel.match(/(?:section|class)\s*([A-Z])/i);
   const detectedClass: ClassSection | null = match
     ? (match[1].toUpperCase() as ClassSection)
     : null;

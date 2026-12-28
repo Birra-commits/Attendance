@@ -1,10 +1,10 @@
 # QR Attendance (one app, no server)
 
 Setup:
-  npx create-expo-app@latest qr-attendance --template blank-typescript
-  cd qr-attendance
-  npx expo install expo-camera expo-document-picker expo-file-system expo-sharing react-native-svg @react-native-async-storage/async-storage
-  npm i react-native-qrcode-svg xlsx
+npx create-expo-app@latest qr-attendance --template blank-typescript
+cd qr-attendance
+npx expo install expo-camera expo-document-picker expo-file-system expo-sharing react-native-svg @react-native-async-storage/async-storage
+npm i react-native-qrcode-svg xlsx
 Copy App.tsx, src/ and app.json over the generated files, then: npx expo start (scan with Expo Go).
 Build an APK to hand out: npx eas build -p android --profile preview
 

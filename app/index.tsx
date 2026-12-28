@@ -28,7 +28,9 @@ import TestsPanel, {
   STORAGE_TESTS_KEY,
   TeacherTest,
 } from "../src/components/TestsPanel";
+import { SelectRoomScreen } from "../src/screens/SelectRoomScreen";
 import { COLORS, sharedStyles } from "../src/theme/styles";
+import { type RoomZone, type TeachingRoom } from "../src/types/roomTest";
 import { SAVED_ROSTERS_KEY, SavedRoster } from "../src/types/roster";
 import {
   AttendanceStatus,
@@ -58,6 +60,7 @@ import type { AvailableTestInfo } from "../src/utils/testTimer";
 type ScreenName =
   | "dashboard"
   | "setup"
+  | "room"
   | "qr"
   | "student"
   | "list"
@@ -130,6 +133,8 @@ interface ExtendedSession {
   isOpen: boolean;
   isLocked?: boolean;
   students: AuditedStudent[];
+  roomLabel?: string;
+  roomZone?: RoomZone;
 }
 
 interface GroupedSessionPackage {
@@ -244,6 +249,7 @@ function namesRoughlyMatch(a: string, b: string): boolean {
 }
 export default function Index() {
   const [screen, setScreen] = useState<ScreenName>("dashboard");
+  const [selectedRoom, setSelectedRoom] = useState<TeachingRoom | null>(null);
   const [sessions, setSessions] = useState<ExtendedSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [showOnboarding, setShowOnboarding] = useState<boolean>(false);
@@ -803,6 +809,7 @@ export default function Index() {
                     totalQuestions: openTest.resultsVisible
                       ? (existing?.totalQuestions ?? openTest.questionsCount)
                       : null,
+                    questions: openTest.questions ?? [],
                   }
                 : null,
             });
@@ -1941,6 +1948,11 @@ export default function Index() {
         rosterStudents: roster.students,
         course: course.trim() || cycleSessions[0].course,
         classSection: roster.classSection || classSection,
+        room:
+          activeSession?.roomLabel ||
+          selectedRoom?.label ||
+          roster.department ||
+          cycleSessions[0].department,
         staffProfile,
       });
 
@@ -2239,6 +2251,20 @@ export default function Index() {
     parsedCycleInputNum > MAX_CYCLE_SESSIONS;
 
   const handleCreateSessionQR = async () => {
+    if (!selectedRoom) {
+      openFancyPopup({
+        title: "Select Room First",
+        message:
+          "Choose a teaching room (RF/LF building room or lab) before creating a list or QR session.",
+        tone: "warning",
+        buttons: [
+          { text: "Cancel", style: "cancel" },
+          { text: "Choose Room", onPress: () => setScreen("room") },
+        ],
+      });
+      return;
+    }
+    const chosenRoom = selectedRoom;
     if (isCycleLimitOverMax) {
       openFancyPopup({
         title: "Cycle Limit Too High",
@@ -2329,6 +2355,8 @@ export default function Index() {
       rosterId: selectedRosterId ?? undefined,
       cycleNumber,
       department: department.trim() || undefined,
+      roomLabel: selectedRoom.label,
+      roomZone: selectedRoom.zone,
       course: course.trim(),
       classSection: classSection as ClassSection,
       ethiopianDate,
@@ -2720,6 +2748,10 @@ export default function Index() {
         rosterStudents: matchingRoster?.students,
         course: activeSession.course,
         classSection: activeSession.classSection,
+        room:
+          activeSession.roomLabel ||
+          selectedRoom?.label ||
+          activeSession.department,
         staffProfile,
         mode,
       });
@@ -3761,6 +3793,17 @@ export default function Index() {
           </View>
 
           <TouchableOpacity
+            style={[sharedStyles.secondaryBtn, { marginBottom: 10 }]}
+            onPress={() => setScreen("room")}
+          >
+            <Text style={sharedStyles.secondaryBtnText}>
+              {selectedRoom
+                ? `Room: ${selectedRoom.zone} · ${selectedRoom.label} (Change)`
+                : "Select Teaching Room (Required)"}
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
             disabled={isCycleLimitOverMax}
             style={[
               sharedStyles.primaryBtn,
@@ -3772,6 +3815,30 @@ export default function Index() {
             <Text style={sharedStyles.primaryBtnText}>Create List QR</Text>
           </TouchableOpacity>
         </ScrollView>
+      )}
+
+      {screen === "room" && (
+        <View style={{ flex: 1 }}>
+          <View
+            style={[
+              sharedStyles.headerRow,
+              { paddingHorizontal: 16, paddingTop: 12 },
+            ]}
+          >
+            <TouchableOpacity onPress={() => setScreen("setup")}>
+              <Text style={styles.backBtn}>‹ Back to Setup</Text>
+            </TouchableOpacity>
+            <Text style={sharedStyles.headerTitle}>Teaching Room</Text>
+            <View style={{ width: 64 }} />
+          </View>
+          <SelectRoomScreen
+            initialRoomId={selectedRoom?.id ?? null}
+            onConfirmRoom={(room: TeachingRoom) => {
+              setSelectedRoom(room);
+              setScreen("setup");
+            }}
+          />
+        </View>
       )}
 
       {screen === "qr" && activeSession && qrPayload && (
@@ -4318,35 +4385,86 @@ export default function Index() {
             <Text style={styles.modalSubtitle}>
               Toggle answers for each question, then submit.
             </Text>
-            <ScrollView style={{ maxHeight: 280, marginTop: 12 }}>
-              {testAnswers.map((ans, i) => (
-                <View key={i} style={styles.questionRow}>
-                  <Text style={styles.studentNameText}>Question {i + 1}</Text>
-                  <TouchableOpacity
-                    style={[
-                      styles.sectionPill,
-                      ans === 1 && styles.sectionPillSelected,
-                    ]}
-                    onPress={() =>
-                      setTestAnswers((prev) =>
-                        prev.map((v, idx) =>
-                          idx === i ? (v === 1 ? 0 : 1) : v,
-                        ),
-                      )
-                    }
-                  >
-                    <Text
-                      style={[
-                        styles.sectionPillText,
-                        ans === 1 && styles.sectionPillTextSelected,
-                      ]}
-                    >
-                      {ans === 1 ? "Selected" : "Tap to Answer"}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-              ))}
+            <ScrollView style={{ maxHeight: 320, marginTop: 12 }}>
+              {(availableTest?.questions?.length ?? 0) > 0
+                ? availableTest!.questions!.map((q, qIdx) => {
+                    const selectedChoice = testAnswers[qIdx] ?? -1;
+                    const labels = ["A", "B", "C", "D"];
+                    return (
+                      <View key={q.id ?? qIdx} style={{ paddingVertical: 10 }}>
+                        <Text style={styles.studentNameText}>
+                          {qIdx + 1}. {q.prompt}
+                        </Text>
+                        <View style={{ gap: 6, marginTop: 8 }}>
+                          {q.options.map((opt, optIdx) => {
+                            const picked = selectedChoice === optIdx;
+                            return (
+                              <TouchableOpacity
+                                key={optIdx}
+                                style={[
+                                  styles.sectionPill,
+                                  picked && styles.sectionPillSelected,
+                                ]}
+                                onPress={() =>
+                                  setTestAnswers((prev) => {
+                                    const base =
+                                      prev.length ===
+                                      availableTest!.questions!.length
+                                        ? [...prev]
+                                        : Array(
+                                            availableTest!.questions!.length,
+                                          ).fill(0);
+                                    base[qIdx] = optIdx;
+                                    return base;
+                                  })
+                                }
+                              >
+                                <Text
+                                  style={[
+                                    styles.sectionPillText,
+                                    picked && styles.sectionPillTextSelected,
+                                  ]}
+                                >
+                                  {labels[optIdx] ?? optIdx + 1}. {opt}
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </View>
+                      </View>
+                    );
+                  })
+                : testAnswers.map((ans, i) => (
+                    <View key={i} style={styles.questionRow}>
+                      <Text style={styles.studentNameText}>
+                        Question {i + 1}
+                      </Text>
+                      <TouchableOpacity
+                        style={[
+                          styles.sectionPill,
+                          ans === 1 && styles.sectionPillSelected,
+                        ]}
+                        onPress={() =>
+                          setTestAnswers((prev) =>
+                            prev.map((v, idx) =>
+                              idx === i ? (v === 1 ? 0 : 1) : v,
+                            ),
+                          )
+                        }
+                      >
+                        <Text
+                          style={[
+                            styles.sectionPillText,
+                            ans === 1 && styles.sectionPillTextSelected,
+                          ]}
+                        >
+                          {ans === 1 ? "Selected" : "Tap to Answer"}
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+                  ))}
             </ScrollView>
+
             <View style={styles.fancyActionRow}>
               <TouchableOpacity
                 style={styles.fancyCloseBtn}
