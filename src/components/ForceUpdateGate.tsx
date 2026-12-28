@@ -15,7 +15,7 @@ const REQUEST_TIMEOUT_MS = 3500;
 
 // Set to true while testing Gist behavior in `npx expo start`;
 // set to false before building production APK if you don't want Metro dev sessions checking remote config.
-const ALLOW_REMOTE_IN_DEV = true;
+const ALLOW_REMOTE_IN_DEV = false;
 
 interface RemoteUpdateConfig {
   minSupportedVersion?: string;

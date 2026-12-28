@@ -1,47 +1,39 @@
-When you are ready to require users to update the app, change three fields in your public Gist version.json—no code edit is needed once ForceUpdateGate.tsx is wired up.
+Before shipping an update, fix the placeholder UPDATE_CONFIG_URL in your file first—right now it is truncated ("[https://gist.githubusercontent.com/----](https://gist.githubusercontent.com/----);), which won't even compile or fetch.
 
-1. Update Your Public Gist version.json
-Edit your Gist so devMode is false and minSupportedVersion 
-(or latestVersion with forceUpdate: true) is higher than the 
-version currently installed on users' phones (for example, "1.0.0" -> "1.1.0"):
-
+Step-by-step release & force-update workflow
+Finish UPDATE_CONFIG_URL and tighten the release guard
+Put your full raw Gist URL in UPDATE_CONFIG_URL.
+Set ALLOW_REMOTE_IN_DEV = false before production APK builds (or keep true only while testing Metro).
+In handleOpenUpdate, fall back to Linking.openURL(config.downloadUrl) if canOpenURL returns false (some Android builds/URLs return false even when a browser or downloader can handle them).
+Bump the app version in your Expo config
+Increment expo.version (for example, 1.0.0 → 1.1.0) and Android versionCode in app.json / app.config.*.
+Keep the Excel/attendance export and local check-in logic intact while rebuilding.
+Build and publish the new APK/release artifact
+Build the production APK and upload it to your hosting target (e.g., GitHub Releases, Cloudflare R2, or direct download link).
+Verify the downloadUrl actually downloads the new APK in a browser before locking users out.
+Update your GitHub Gist JSON
+Set devMode to false (unless you intentionally want the amber banner instead of a lock).
+Set latestVersion to the new release version (e.g., "1.1.0").
+Set minSupportedVersion to the lowest version allowed to keep running (e.g., "1.1.0" to force everyone older to update, or "1.0.0" to allow older builds).
+Set forceUpdate to true if you want behind-latest users blocked immediately.
+Update downloadUrl, title, and message.
 {
-  "minSupportedVersion": "1.1.0",
-  "latestVersion": "1.1.0",
-  "forceUpdate": true,
-  "devMode": false,
-  "title": "Update Required",
-  "message": "A new version of the Attendance app is ready. Please download and install the latest update to continue.",
-  "downloadUrl": "https://github.com/Birra-commits/attendance/releases/latest"
-}
-
-
-2. What Happens on Users' Phones
-When online: ForceUpdateGate sees "devMode": false 
-and currentVersion ("1.0.0") < minSupportedVersion ("1.1.0"). 
-It hides the dev banner and locks the screen behind the Update 
-Required modal. Tapping Download Update opens downloadUrl in their 
-browser so they can download and install the new .apk.
-
-When offline: If a phone has no internet connection 
-(or takes longer than 3500ms), the request aborts silently so 
-offline attendance recording keeps working without locking users 
-out in the field.
-
-3. Checklist Before Pushing a Forced Update to Real Users
-Build and upload the new APK first: Bump "version" in app.json 
-to "1.1.0", build the .apk, and upload it to downloadUrl 
-(such as a GitHub Release or direct APK link) before editing the 
-Gist, so users don't hit a dead link.
-
-Test the modal right now on npx expo start: With 
-ALLOW_REMOTE_IN_DEV = true in ForceUpdateGate.tsx 
-(which treats Expo Go's version as "1.0.0"), 
-saving "devMode": false and "minSupportedVersion": "1.1.0" in 
-your Gist and reloading (r in PowerShell) will immediately switch 
-from the banner to the blocking Update Required modal.
-
-Set ALLOW_REMOTE_IN_DEV = false before your production build: 
-Change ALLOW_REMOTE_IN_DEV back to false in ForceUpdateGate.tsx 
-before building your production APK so future local Metro runs 
-stay unblocked.
+Copy path
+minSupportedVersion: "1.1.0"
+Copy path
+latestVersion: "1.1.0"
+Copy path
+forceUpdate: true
+Copy path
+devMode: false
+Copy path
+title: "Attendance App Update Required"
+Copy path
+message: "Please install v1.1.0 for the latest QR check-in and Excel report fixes."
+Copy path
+downloadUrl: "https://example.com/attendance-1.1.0.apk"
+Copy path
+Verify both paths
+Old build + online: Confirm the Modal opens, blocks dismissal, and launches downloadUrl.
+Old build + offline/hotspot: Confirm the 3500ms timeout fails silently so local classroom check-ins still work.
+New build + online: Confirm compareSemver(currentVersion, minSupportedVersion) is >= 0 and no modal appears.
