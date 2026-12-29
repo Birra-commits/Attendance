@@ -23,27 +23,18 @@ export function StudentTestScreen({
   const [answers, setAnswers] = useState<Record<string, number>>({});
 
   const isActiveTest = session.isOpen && !session.isLocked;
-  const questions = session.questions;
+  const questions = session.questions ?? [];
+  const safeIndex =
+    questions.length === 0 ? 0 : Math.min(index, questions.length - 1);
   const current = questions[index];
 
-  if (!current) {
-    return (
-      <View style={styles.lockedWrap}>
-        <Text style={styles.lockedTitle}>No Active Question</Text>
-        <Text style={styles.lockedSub}>
-          Questions are not ready yet for Room {session.roomLabel}.
-        </Text>
-      </View>
-    );
-  }
-
-  if (!isActiveTest || questions.length === 0) {
+  if (!isActiveTest || questions.length === 0 || !current) {
     return (
       <View style={styles.lockedWrap}>
         <Text style={styles.lockedTitle}>No Active Test Right Now</Text>
         <Text style={styles.lockedSub}>
           Room {session.roomLabel} is currently{" "}
-          {session.isLocked ? "locked" : "closed"}.
+          {session.isLocked ? "locked" : "closed or has no questions"}.
         </Text>
       </View>
     );

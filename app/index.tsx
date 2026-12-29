@@ -787,7 +787,9 @@ export default function Index() {
               currentTests.find(
                 (t) =>
                   t.isOpen &&
-                  (!t.sessionId || t.sessionId === requestedSessionId),
+                  (!t.sessionId ||
+                    !requestedSessionId ||
+                    t.sessionId === requestedSessionId),
               ) ?? null;
             const existing = openTest?.submissions.find(
               (sub) => normalizeId(sub.studentId) === studentId,
@@ -1690,6 +1692,8 @@ export default function Index() {
       rosterId: quickRosterId,
       cycleNumber: quickCycleNum,
       department: quickDept === "Not Specified" ? undefined : quickDept,
+      roomLabel: activeSession?.roomLabel,
+      roomZone: activeSession?.roomZone,
       course: quickCourse,
       classSection: quickSection,
       ethiopianDate,
@@ -1932,6 +1936,10 @@ export default function Index() {
 
   const handleExportCycleReport = async (roster: SavedRoster) => {
     const cycleSessions = getRosterCycleSessions(roster.id);
+    const mappedSessions: CycleSessionData[] = cycleSessions.map((s) => ({
+      ...s,
+      roomLabel: s.roomLabel,
+    }));
     if (cycleSessions.length === 0) {
       openFancyPopup({
         title: "No Sessions",
@@ -2741,10 +2749,14 @@ export default function Index() {
     const batch = activeSession.rosterId
       ? getRosterCycleSessions(activeSession.rosterId)
       : [activeSession];
+    const mappedSessions: CycleSessionData[] = batch.map((s) => ({
+      ...s,
+      roomLabel: s.roomLabel,
+    }));
 
     try {
       const exported = await exportSessionsToStyledExcel({
-        sessions: batch as CycleSessionData[],
+        sessions: mappedSessions,
         rosterStudents: matchingRoster?.students,
         course: activeSession.course,
         classSection: activeSession.classSection,

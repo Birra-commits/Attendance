@@ -25,6 +25,7 @@ export interface CycleSessionData {
   rosterId?: string;
   cycleNumber?: number;
   department?: string;
+  roomLabel?: string;
   course: string;
   classSection: string;
   ethiopianDate: string;
@@ -536,7 +537,7 @@ export function appendAllAttendanceSheets(params: {
   });
 
   const lastSession = orderedSessions[orderedSessions.length - 1];
-  const roomLabel = (room || lastSession?.department || "").trim();
+  const fallbackRoom = (room || lastSession?.department || "").trim();
   const signRow = 3 + roster.length + 2;
   setCell(wsClass, signRow, 1, "Teacher / Instructor:", {
     font: { bold: true, color: { rgb: COLORS.darkSlate } },
@@ -551,14 +552,18 @@ export function appendAllAttendanceSheets(params: {
     font: { color: { rgb: COLORS.text } },
   });
 
-  if (roomLabel) {
-    setCell(wsClass, signRow + 2, 1, "Room:", {
-      font: { bold: true, color: { rgb: COLORS.darkSlate } },
+  setCell(wsClass, signRow + 2, 1, "Room:", {
+    font: { bold: true, color: { rgb: COLORS.darkSlate } },
+  });
+
+  orderedSessions.forEach((ses, i) => {
+    const statusCol = 5 + i * 2;
+    const sessionRoom = (ses.roomLabel || fallbackRoom || "-").trim();
+    setCell(wsClass, signRow + 2, statusCol, sessionRoom, {
+      font: { bold: true, color: { rgb: COLORS.darkSlate }, sz: 10 },
+      alignment: { horizontal: "left", vertical: "center" },
     });
-    setCell(wsClass, signRow + 2, 2, roomLabel, {
-      font: { color: { rgb: COLORS.text } },
-    });
-  }
+  });
 
   wsClass["!merges"] = classMerges;
   setSheetBounds(
